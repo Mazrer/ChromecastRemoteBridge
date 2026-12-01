@@ -42,7 +42,20 @@
 
 ---
 
-## 快速构建与安装
+## 直接下载安装（免编译）
+
+如果你不想自己配置 Xcode / Swift 环境，可以直接下载打包好的无签名安装包（Apple Silicon / macOS 14.0+）：
+
+- 👉 **[下载 ChromecastRemoteBridge-macOS-arm64.dmg](https://github.com/Mazrer/ChromecastRemoteBridge/raw/main/dist/ChromecastRemoteBridge-macOS-arm64.dmg)**（仅 504 KB，双击打开后拖入 `Applications` 即可）
+
+> **首次打开提示**：由于开源分发包未经过 Apple 开发者公证，首次双击打开时如果 macOS 拦截提示“无法验证开发者”，请在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行一次：
+> ```bash
+> xattr -cr /Applications/ChromecastRemoteBridge.app
+> ```
+
+---
+
+## 快速构建与安装（从源码）
 
 1. 克隆仓库：
 
