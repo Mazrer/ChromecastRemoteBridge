@@ -25,10 +25,14 @@
 
 ---
 
-## 系统要求
+## 系统要求与硬件说明
 
 - macOS 14.0 (Sonoma) 或更高版本（Apple Silicon）
 - 已通过系统「蓝牙」配对连接的 **Chromecast Remote**（`VID: 0x18D1`, `PID: 0x9450`）
+- **实测适配的芯片方案**：
+  - 主控芯片厂商：**珠海杰理科技（`zhuhai_jieli`）BLE SoC 方案**（第三方/兼容款 Chromecast 语音遥控器，固件版本 `0.0.1`）
+  - 语音协议：标准 Android TV Voice over BLE（ATVV，`AB5E0001` GATT 服务 + `16kHz` IMA-ADPCM 音频流）
+  - > **注**：Google 原厂 Chromecast Voice Remote（如 G9N9N 等）采用不同的蓝牙主控芯片与固件，部分按键 Usage 码或 ATVV 语音帧格式可能存在差异，如遇按键未识别可通过「高级 → 查看运行日志」核对码值后调整。
 - 首次使用时需授予以下系统权限：
   - **辅助功能（Accessibility）**：用于发送系统快捷键、媒体键与鼠标事件
   - **蓝牙（Bluetooth）**：用于监听语音控制键及遥控器麦克风音频流
