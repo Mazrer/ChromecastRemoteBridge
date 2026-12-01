@@ -33,6 +33,8 @@
   - 主控芯片厂商：**珠海杰理科技（`zhuhai_jieli`）BLE SoC 方案**（第三方/兼容款 Chromecast 语音遥控器，固件版本 `0.0.1`）
   - 语音协议：标准 Android TV Voice over BLE（ATVV，`AB5E0001` GATT 服务 + `16kHz` IMA-ADPCM 音频流）
   - > **注**：Google 原厂 Chromecast Voice Remote（如 G9N9N 等）采用不同的蓝牙主控芯片与固件，部分按键 Usage 码或 ATVV 语音帧格式可能存在差异，如遇按键未识别可通过「高级 → 查看运行日志」核对码值后调整。
+
+![Chromecast 遥控器按键与语音键布局](assets/remote-layout.jpg)
 - 首次使用时需授予以下系统权限：
   - **辅助功能（Accessibility）**：用于发送系统快捷键、媒体键与鼠标事件
   - **蓝牙（Bluetooth）**：用于监听语音控制键及遥控器麦克风音频流
@@ -84,6 +86,7 @@ chmod +x scripts/build_and_install.sh
 - `Resources/Info.plist`：应用 Bundle 配置与系统权限说明
 - `Package.swift`：SwiftPM 工程描述文件
 - `scripts/build_and_install.sh`：一键编译、签名、安装与启动脚本
+- `assets/remote-layout.jpg`：适配遥控器外观与语音键示意图
 
 运行态数据保存在用户目录 `~/.local/share/chromecast-remote-mac/`：
 - `keymap.json`：按键映射配置文件
