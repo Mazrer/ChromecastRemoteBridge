@@ -16,6 +16,10 @@ let package = Package(
         .executableTarget(
             name: "ChromecastRemoteBridge",
             path: "Sources/ChromecastRemoteBridge"
+        ),
+        .testTarget(
+            name: "ChromecastRemoteBridgeTests",
+            dependencies: ["ChromecastRemoteBridge"]
         )
     ]
 )
