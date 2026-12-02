@@ -4,6 +4,7 @@ import AVFoundation
 import CoreBluetooth
 import CoreGraphics
 import Foundation
+import IOKit.hid
 import Speech
 import SwiftUI
 
@@ -184,7 +185,7 @@ enum KeymapStore {
         "0x0078": KeyMapping(label: "Netflix (下一曲)", type: "media", keyCode: nil, modifiers: nil, mediaKey: "next", repeatable: false),
         "0x0189": KeyMapping(label: "信号源 Input 键", type: "mode_toggle", keyCode: nil, modifiers: nil, mediaKey: "mouse_mode", repeatable: false),
         "0x019E": KeyMapping(label: "开关机键", type: "key", keyCode: 12, modifiers: ["control", "command"], mediaKey: nil, repeatable: false),
-        "voice": KeyMapping(label: "语音键 (聚焦搜索)", type: "key", keyCode: 49, modifiers: ["command"], mediaKey: nil, repeatable: false)
+        "voice": KeyMapping(label: "语音键 (遥控器听写)", type: "remote_dictation", keyCode: nil, modifiers: nil, mediaKey: nil, repeatable: false)
     ]
 
     static func loadOrCreate() -> [String: KeyMapping] {
@@ -354,24 +355,92 @@ enum SystemEventPoster {
         postMediaKey(7)
     }
 
-    static func pasteText(_ text: String) {
+    @MainActor static func pasteText(_ text: String, to target: DictationTarget?, replacing insertion: DictationTarget.Insertion? = nil,
+                                     onConfirmed: ((DictationTarget.Insertion) -> Void)? = nil, while isCurrent: () -> Bool) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        let pasteboard = NSPasteboard.general
-        let previousString = pasteboard.string(forType: .string)
-        pasteboard.clearContents()
-        pasteboard.setString(trimmed, forType: .string)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-            postKey(keyCode: 9, modifierNames: ["command"]) // Cmd + V
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                if let previousString {
-                    pasteboard.clearContents()
-                    pasteboard.setString(previousString, forType: .string)
+        guard !trimmed.isEmpty, isCurrent(), isAccessibilityTrusted(), let target, let field = target.focusedField() else { return false }
+        var replacementEvents: [CGEvent]?
+        if let insertion {
+            guard let events = unicodeEvents(for: trimmed), insertion.selectOriginal(in: field) else { return false }
+            replacementEvents = events
+        }
+        guard let initial = DictationTarget.position(in: field, checkPlaceholder: insertion == nil) else { return false }
+        if let insertion, initial.location != insertion.location || initial.length != insertion.original.utf16.count { return false }
+        func confirmed(within timeout: Duration, changedDuringInput: Bool = false) async -> Bool {
+            let clock = ContinuousClock()
+            let deadline = clock.now + timeout
+            var confirmation = DictationTarget.Confirmation()
+            while clock.now < deadline {
+                guard isCurrent(), target.focusedField() != nil, !Task.isCancelled else { return false }
+                let matches = DictationTarget.containsInsertedText(trimmed, in: field, from: initial, changedDuringInput: changedDuringInput)
+                if confirmation.observe(matches, at: clock.now) {
+                    if let onConfirmed, let receipt = target.insertion(of: trimmed, from: initial, in: field) { onConfirmed(receipt) }
+                    return true
                 }
+                try? await Task.sleep(for: .milliseconds(35))
+            }
+            return false
+        }
+        if let replacementEvents {
+            guard isCurrent(), target.focusedField() != nil else { return false }
+            for event in replacementEvents { event.postToPid(target.pid) }
+            return await confirmed(within: .milliseconds(1200))
+        }
+        if initial.emptyParagraph, DictationTarget.isEmptyWebEditor(field, at: initial) {
+            // 通过真实编辑事件提交整段文字。直接设置 AXValue 可能只更新画面，遗漏网页的 input 事件。
+            guard let events = unicodeEvents(for: trimmed) else { return false }
+            for index in stride(from: 0, to: events.count, by: 2) {
+                guard isCurrent(), target.focusedField() != nil else { return false }
+                events[index].postToPid(target.pid)
+                events[index + 1].postToPid(target.pid)
+            }
+            if await confirmed(within: .milliseconds(550)) { return true }
+            guard isCurrent(), !Task.isCancelled, target.focusedField() != nil,
+                  let unchanged = DictationTarget.position(in: field),
+                  DictationTarget.isEmptyWebEditor(field, at: unchanged) else { return false }
+        }
+        // 旧版借助下面的快捷键输入，恢复剪贴板时可能覆盖其他应用刚复制的内容。
+        // Cmd + V
+        let chunks = trimmed.contains(where: { $0.isNewline }) ? [trimmed] : trimmed.map(String.init)
+        let length = trimmed.utf16.count
+        var changedDuringInput = false
+        var posted = 0
+        for chunk in chunks {
+            guard let events = unicodeEvents(for: chunk) else { return false }
+            for index in stride(from: 0, to: events.count, by: 2) {
+                let sameLengthHint = posted == 1 && initial.emptyParagraph && initial.count == length && initial.location == length && initial.length == 0
+                if posted.isMultiple(of: 12) || sameLengthHint {
+                    if posted > 0 { try? await Task.sleep(for: .milliseconds(sameLengthHint ? 55 : 12)) }
+                    guard isCurrent(), let current = target.focusedField(), CFEqual(field, current) else { return false }
+                    if sameLengthHint, let intermediate = DictationTarget.position(in: field) { changedDuringInput = intermediate != initial }
+                }
+                events[index].postToPid(target.pid)
+                events[index + 1].postToPid(target.pid)
+                posted += 1
             }
         }
+        return await confirmed(within: .milliseconds(1200), changedDuringInput: changedDuringInput)
+    }
+
+    static func unicodeEvents(for text: String) -> [CGEvent]? {
+        let units = Array(text.utf16)
+        var events: [CGEvent] = []
+        var start = 0
+        while start < units.count {
+            var end = min(start + 20, units.count)
+            if end < units.count, (0xDC00...0xDFFF).contains(units[end]) { end -= 1 }
+            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return nil }
+            units.withUnsafeBufferPointer { buffer in
+                for event in [down, up] {
+                    event.flags = []
+                    event.keyboardSetUnicodeString(stringLength: end - start, unicodeString: buffer.baseAddress! + start)
+                }
+            }
+            events.append(contentsOf: [down, up])
+            start = end
+        }
+        return events
     }
 
     private static func postKey(keyCode: UInt16, modifierNames: [String]) {
@@ -578,19 +647,30 @@ enum RemoteVoiceOverlayState: Equatable {
     case finalizing
     case completed(String)
     case failed(String)
+    case unconfirmed(String)
+    case retrying
+    case review(original: String, candidate: String, canReplace: Bool, note: String?)
+    case notice(String)
 }
 
 final class RemoteVoiceOverlayModel: ObservableObject {
     @Published var state: RemoteVoiceOverlayState = .hidden
     @Published var transcript: String = ""
+    @Published var stablePrefix = ""
+    @Published var levels = DictationLevelMeter().levels
+    @Published var canRetry = false
     var onFinishAndPaste: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var onCopy: ((String) -> Void)?
+    var onRetry: (() -> Void)?
+    var onKeep: (() -> Void)?
+    var onCopyCandidate: (() -> Void)?
+    var onReplace: (() -> Void)?
 }
 
 private enum RemoteVoiceOverlayLayout {
-    static let designWidth: CGFloat = 940
-    static let fixedHeight: CGFloat = 450
     static let compactScale: CGFloat = 0.5
-    static let compactInset: CGFloat = 24
+    static let compactInset: CGFloat = 7
     static let controlsWidth: CGFloat = 54 + 70 * 2 + 8 * 2
     static let messageWidth: CGFloat = 342
     static let previewWidth: CGFloat = 596
@@ -600,21 +680,37 @@ final class RemoteVoiceOverlayController {
     private let model = RemoteVoiceOverlayModel()
     private var panel: RemoteVoiceFloatingPanel?
     private var hideWorkItem: DispatchWorkItem?
+    private var meter = DictationLevelMeter()
+    private var contentSize = NSSize.zero
 
     var onFinishAndPaste: (() -> Void)? {
         didSet { model.onFinishAndPaste = onFinishAndPaste }
     }
+    var onCancel: (() -> Void)? { didSet { model.onCancel = onCancel } }
+    var onCopy: ((String) -> Void)? { didSet { model.onCopy = onCopy } }
+    var onRetry: (() -> Void)? { didSet { model.onRetry = onRetry } }
+    var onKeep: (() -> Void)? { didSet { model.onKeep = onKeep } }
+    var onCopyCandidate: (() -> Void)? { didSet { model.onCopyCandidate = onCopyCandidate } }
+    var onReplace: (() -> Void)? { didSet { model.onReplace = onReplace } }
 
     func showRecording(transcript: String = "") {
         hideWorkItem?.cancel()
         hideWorkItem = nil
         model.transcript = transcript
+        model.stablePrefix = ""
+        meter = DictationLevelMeter()
+        model.levels = meter.levels
         model.state = .recording
         presentPanel()
     }
 
-    func updateTranscript(_ text: String) {
+    func updateLevels(_ samples: [Float]) {
+        if model.state == .recording, meter.append(samples) { model.levels = meter.levels }
+    }
+
+    func updateTranscript(_ text: String, stablePrefix: String) {
         model.transcript = text
+        model.stablePrefix = stablePrefix
         if case .hidden = model.state { return }
         presentPanel()
     }
@@ -626,12 +722,13 @@ final class RemoteVoiceOverlayController {
         presentPanel()
     }
 
-    func showCompleted(_ text: String) {
+    func showCompleted(_ text: String, canRetry: Bool = false) {
         hideWorkItem?.cancel()
         model.transcript = text
+        model.canRetry = canRetry
         model.state = .completed(text)
         presentPanel()
-        scheduleAutoHide(after: 1.35)
+        scheduleAutoHide(after: canRetry ? 4.5 : 1.35)
     }
 
     func showFailed(_ message: String) {
@@ -639,6 +736,37 @@ final class RemoteVoiceOverlayController {
         model.state = .failed(message)
         presentPanel()
         scheduleAutoHide(after: 2.0)
+    }
+
+    func showUnconfirmed(_ text: String, canRetry: Bool = false) {
+        hideWorkItem?.cancel()
+        model.canRetry = canRetry
+        model.state = .unconfirmed(text)
+        presentPanel()
+        scheduleAutoHide(after: 7)
+    }
+
+    func showRetrying() {
+        hideWorkItem?.cancel()
+        model.state = .retrying
+        presentPanel()
+    }
+
+    func showReview(original: String, candidate: String, canReplace: Bool, note: String?) {
+        hideWorkItem?.cancel()
+        model.state = .review(original: original, candidate: candidate, canReplace: canReplace, note: note)
+        presentPanel()
+    }
+
+    func showNotice(_ text: String) {
+        hideWorkItem?.cancel()
+        model.state = .notice(text)
+        presentPanel()
+        scheduleAutoHide(after: 3)
+    }
+
+    func dismissUnconfirmed() {
+        if case .unconfirmed = model.state { hideImmediately() }
     }
 
     func hideImmediately() {
@@ -660,22 +788,44 @@ final class RemoteVoiceOverlayController {
 
     private func presentPanel() {
         let panel = self.panel ?? makePanel()
+        let live = model.state == .recording || model.state == .finalizing
+        let preview = live && !model.transcript.isEmpty
+        let designWidth: CGFloat
+        var designHeight: CGFloat = preview ? 252 : 96
+        var scale = RemoteVoiceOverlayLayout.compactScale
+        switch model.state {
+        case .recording, .finalizing: designWidth = preview ? 656 : 266
+        case .unconfirmed: designWidth = model.canRetry ? 560 : 448
+        case .completed: designWidth = model.canRetry ? 440 : 356
+        case .failed, .retrying, .notice: designWidth = 486
+        case .review:
+            designWidth = 420
+            designHeight = 220
+            scale = 1
+        default: designWidth = 356
+        }
         let size = NSSize(
-            width: RemoteVoiceOverlayLayout.designWidth * RemoteVoiceOverlayLayout.compactScale + RemoteVoiceOverlayLayout.compactInset * 2,
-            height: RemoteVoiceOverlayLayout.fixedHeight * RemoteVoiceOverlayLayout.compactScale + RemoteVoiceOverlayLayout.compactInset * 2
+            width: designWidth * scale + RemoteVoiceOverlayLayout.compactInset * 2,
+            height: designHeight * scale + RemoteVoiceOverlayLayout.compactInset * 2
         )
-
-        if !(panel.contentView is NSHostingView<AnyView>) {
+        switch model.state {
+        case .recording, .unconfirmed, .review, .retrying: panel.ignoresMouseEvents = false
+        case .completed: panel.ignoresMouseEvents = !model.canRetry
+        default: panel.ignoresMouseEvents = true
+        }
+        let resized = size != contentSize
+        if resized {
+            contentSize = size
             let content = AnyView(
                 RemoteVoiceOverlayView(model: model)
                     .frame(
-                        width: RemoteVoiceOverlayLayout.designWidth,
-                        height: RemoteVoiceOverlayLayout.fixedHeight
+                        width: designWidth,
+                        height: designHeight
                     )
-                    .scaleEffect(RemoteVoiceOverlayLayout.compactScale)
+                    .scaleEffect(scale)
                     .frame(
-                        width: RemoteVoiceOverlayLayout.designWidth * RemoteVoiceOverlayLayout.compactScale,
-                        height: RemoteVoiceOverlayLayout.fixedHeight * RemoteVoiceOverlayLayout.compactScale
+                        width: designWidth * scale,
+                        height: designHeight * scale
                     )
                     .padding(RemoteVoiceOverlayLayout.compactInset)
                     .frame(width: size.width, height: size.height)
@@ -683,9 +833,9 @@ final class RemoteVoiceOverlayController {
             panel.contentView = NSHostingView(rootView: content)
         }
 
-        if !panel.isVisible {
+        if !panel.isVisible || resized {
             let mouseLocation = NSEvent.mouseLocation
-            let screen = NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) }) ?? NSScreen.main
+            let screen = (panel.isVisible ? panel.screen : nil) ?? NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) }) ?? NSScreen.main
             if let visibleFrame = screen?.visibleFrame {
                 let origin = NSPoint(
                     x: visibleFrame.midX - size.width / 2,
@@ -752,10 +902,35 @@ private struct RemoteVoiceOverlayView: View {
                 EmptyView()
             case .completed:
                 RemoteVoiceSurface(tone: .accent) {
-                    Label("已输入 · 遥控器语音", systemImage: "checkmark")
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(.white)
+                    HStack(spacing: 18) {
+                        Label(model.canRetry ? "已输入" : "已输入 · 遥控器语音", systemImage: "checkmark")
+                        if model.canRetry { retryButton }
+                    }.font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
                 }
+            case .unconfirmed(let text):
+                RemoteVoiceSurface {
+                    HStack(spacing: 16) {
+                        Text("未确认写入")
+                        Button("复制听写") { model.onCopy?(text) }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityLabel("复制这次听写")
+                        if model.canRetry { retryButton }
+                    }
+                    .font(.system(size: 24, weight: .semibold))
+                }
+            case .retrying:
+                RemoteVoiceSurface {
+                    HStack(spacing: 18) {
+                        Text("正在用常用词重识别")
+                        Button("取消") { model.onKeep?() }.buttonStyle(.plain)
+                    }.font(.system(size: 24, weight: .medium))
+                }
+            case .notice(let message):
+                RemoteVoiceSurface { Text(message).font(.system(size: 24, weight: .medium)) }
+            case .review(let original, let candidate, let canReplace, let note):
+                DictationReviewView(original: original, candidate: candidate, canReplace: canReplace, note: note,
+                                    keep: { model.onKeep?() }, copy: { model.onCopyCandidate?() }, replace: { model.onReplace?() })
             default:
                 VStack(spacing: 8) {
                     if hasLivePreview {
@@ -768,13 +943,22 @@ private struct RemoteVoiceOverlayView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }
 
+    private var retryButton: some View {
+        Button("常用词重识别") { model.onRetry?() }.buttonStyle(.plain).underline()
+    }
+
     private var transcriptPreview: some View {
-        RemoteVoiceSurface(form: .preview) {
-            Text(model.transcript)
+        let tail = model.transcript.suffix(66)
+        let stableCount = max(0, model.stablePrefix.count - (model.transcript.count - tail.count))
+        let stable = Text(String(tail.prefix(stableCount))).foregroundColor(.primary)
+        let tentative = Text(String(tail.dropFirst(stableCount))).foregroundColor(.secondary)
+        return RemoteVoiceSurface(form: .preview) {
+            Text("\(stable)\(tentative)")
                 .font(.system(size: 26, weight: .medium))
-                .foregroundStyle(.primary)
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
+                .truncationMode(.head)
+                .accessibilityLabel(model.transcript)
                 .frame(width: RemoteVoiceOverlayLayout.previewWidth, alignment: .leading)
                 .padding(.vertical, 4)
         }
@@ -795,17 +979,17 @@ private struct RemoteVoiceOverlayView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else if model.state == .recording && isCapsuleHovered {
-                    Button {
-                        model.onFinishAndPaste?()
-                    } label: {
-                        Label("完成", systemImage: "checkmark")
-                            .font(.system(size: 24, weight: .semibold))
+                    HStack(spacing: 20) {
+                        Button("取消") { model.onCancel?() }
+                        Button("完成") { model.onFinishAndPaste?() }
                             .foregroundStyle(Color.accentColor)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
                     }
+                    .font(.system(size: 24, weight: .semibold))
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
+                } else if model.state == .finalizing {
+                    Label("正在转写", systemImage: "hourglass")
+                        .font(.system(size: 24, weight: .medium))
                 } else {
                     recordingIndicators
                 }
@@ -820,7 +1004,7 @@ private struct RemoteVoiceOverlayView: View {
 
     private var recordingIndicators: some View {
         HStack(spacing: 8) {
-            RemoteVoiceWaveformDecoration(isActive: isAnimating)
+            RemoteVoiceWaveformDecoration(levels: model.levels.reversed())
                 .frame(width: 70, height: 44)
             TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isAnimating || reduceMotion)) { context in
                 let phase = isAnimating && !reduceMotion
@@ -842,9 +1026,11 @@ private struct RemoteVoiceOverlayView: View {
                 .scaleEffect(1 + sin(phase) * 0.035)
             }
             .frame(width: 54, height: 54)
-            RemoteVoiceWaveformDecoration(isActive: isAnimating)
+            RemoteVoiceWaveformDecoration(levels: model.levels)
                 .frame(width: 70, height: 44)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在聆听，遥控器返回键取消")
     }
 }
 
@@ -914,29 +1100,18 @@ private struct RemoteVoiceSurfaceShape: Shape {
 }
 
 private struct RemoteVoiceWaveformDecoration: View {
-    var isActive = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let levels: [Float]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isActive || reduceMotion)) { context in
-            waveform(phase: isActive && !reduceMotion
-                     ? context.date.timeIntervalSinceReferenceDate * .pi * 2 : 0)
-        }
-        .allowsHitTesting(false)
-    }
-
-    private func waveform(phase: Double) -> some View {
         GeometryReader { proxy in
             let size = proxy.size
             let middle = size.height / 2
-            let step: CGFloat = 8
+            let step = size.width / CGFloat(levels.count)
 
             Path { path in
-                for x in stride(from: CGFloat.zero, through: size.width, by: step) {
-                    let progress = x / max(size.width, 1)
-                    let envelope = sin(progress * .pi)
-                    let pulse = 0.35 + abs(sin(progress * .pi * 3.5 + phase)) * 0.65
-                    let halfHeight = 3 + envelope * 15 * pulse
+                for (index, level) in levels.enumerated() {
+                    let x = (CGFloat(index) + 0.5) * step
+                    let halfHeight = 2 + CGFloat(level) * (middle - 3)
                     path.move(to: CGPoint(x: x, y: middle - halfHeight))
                     path.addLine(to: CGPoint(x: x, y: middle + halfHeight))
                 }
@@ -1047,14 +1222,45 @@ final class ModeHUDPanel {
 
 // MARK: - Log Stream Monitor
 
-final class LogStreamMonitor {
-    private var process: Process?
-    private var outputPipe: Pipe?
-    private var errorPipe: Pipe?
-    private var buffer = Data()
-    private var isStopped = false
-    private var didLogFirstReportLine = false
+enum ChromecastRemote {
+    static let vendorID = 0x18D1
+    static let productID = 0x9450
+    static let hidMatches: [[String: Any]] = [kIOHIDTransportBluetoothValue, kIOHIDTransportBluetoothLowEnergyValue].map {
+        [kIOHIDVendorIDKey: vendorID, kIOHIDProductIDKey: productID, kIOHIDTransportKey: $0]
+    }
 
+    static func matchesPnP(_ data: Data) -> Bool {
+        let bytes = Array(data)
+        guard bytes.count == 7, bytes[0] == 1 || bytes[0] == 2 else { return false }
+        let vendor = Int(bytes[1]) | Int(bytes[2]) << 8
+        let product = Int(bytes[3]) | Int(bytes[4]) << 8
+        return vendor == vendorID && product == productID
+    }
+
+    static func matchesName(_ name: String?) -> Bool {
+        guard let name else { return false }
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["chromecast remote", "chromecast voice remote", "chromecast with google tv remote"].contains(normalized)
+    }
+
+    static func nextCandidate(_ live: [(id: UUID, name: String?)], excluding skipped: Set<UUID>) -> UUID? {
+        live.filter { !skipped.contains($0.id) }.min {
+            let lhs = matchesName($0.name), rhs = matchesName($1.name)
+            return lhs == rhs ? $0.id.uuidString < $1.id.uuidString : lhs
+        }?.id
+    }
+}
+
+enum RemoteKeyState {
+    case disconnected, ready, needsPermission, unavailable
+}
+
+final class RemoteKeyMonitor {
+    private var manager: IOHIDManager?
+    private var devices: [UInt: IOReturn] = [:]
+    private var owner: UInt?
+    private var managerDenied = false
+    private var lastAccessGranted = false
     private var activeUsage: UInt16?
     private var repeatInitialTimer: Timer?
     private var repeatIntervalTimer: Timer?
@@ -1062,141 +1268,92 @@ final class LogStreamMonitor {
 
     var onUsageReceived: ((UInt16, Bool) -> Void)?
     var onUsageReleased: ((UInt16) -> Void)?
-    var onStatusChanged: ((Bool) -> Void)?
+    var onStatusChanged: ((RemoteKeyState) -> Void)?
 
-    private let reportRegex = try! NSRegularExpression(
-        pattern: #"Updated input report for ID #2: \{length = 2, bytes = 0x([0-9a-fA-F]{4})\}"#,
-        options: []
-    )
+    var state: RemoteKeyState {
+        if devices.values.contains(kIOReturnSuccess) { return .ready }
+        if managerDenied || devices.values.contains(where: Self.permissionDenied) { return .needsPermission }
+        return devices.isEmpty ? .disconnected : .unavailable
+    }
+
+    private static func permissionDenied(_ result: IOReturn) -> Bool {
+        result == kIOReturnNotPermitted || result == kIOReturnNotPrivileged
+    }
 
     func start() {
-        isStopped = false
-        launchLogProcess()
+        guard manager == nil else { return }
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+        self.manager = manager
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerSetDeviceMatchingMultiple(manager, ChromecastRemote.hidMatches as CFArray)
+        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, result, _, device in
+            guard let context else { return }
+            let monitor = Unmanaged<RemoteKeyMonitor>.fromOpaque(context).takeUnretainedValue()
+            monitor.deviceAdded(UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()), result: result)
+        }, context)
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
+            guard let context else { return }
+            let monitor = Unmanaged<RemoteKeyMonitor>.fromOpaque(context).takeUnretainedValue()
+            monitor.deviceRemoved(UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque()))
+        }, context)
+        IOHIDManagerRegisterInputReportCallback(manager, { context, result, sender, type, reportID, report, length in
+            guard let context, let sender, result == kIOReturnSuccess, type == kIOHIDReportTypeInput,
+                  reportID == 2, length == 2 || length == 3 else { return }
+            let monitor = Unmanaged<RemoteKeyMonitor>.fromOpaque(context).takeUnretainedValue()
+            monitor.receive(Data(bytes: report, count: length), reportID: reportID, from: UInt(bitPattern: sender))
+        }, context)
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        managerDenied = Self.permissionDenied(IOHIDManagerOpen(manager, 0))
+        lastAccessGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        onStatusChanged?(state)
     }
 
     func stop() {
-        isStopped = true
+        if let manager {
+            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            IOHIDManagerClose(manager, 0)
+            self.manager = nil
+        }
         resetPressedState()
-        terminateLogProcess()
+        devices.removeAll()
+        managerDenied = false
+        onStatusChanged?(state)
+    }
+
+    func retryAfterPermissionChange() {
+        guard state == .needsPermission else { return }
+        let granted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        if granted && !lastAccessGranted { stop(); start() }
+        lastAccessGranted = granted
+    }
+
+    func deviceAdded(_ id: UInt, result: IOReturn) {
+        devices[id] = result
+        onStatusChanged?(state)
+    }
+
+    func deviceRemoved(_ id: UInt) {
+        devices.removeValue(forKey: id)
+        if owner == id { resetPressedState() }
+        onStatusChanged?(state)
+    }
+
+    func receive(_ data: Data, reportID: UInt32, from id: UInt) {
+        guard devices[id] == kIOReturnSuccess, reportID == 2, owner == nil || owner == id else { return }
+        let bytes = Array(data)
+        guard bytes.count == 2 || (bytes.count == 3 && bytes[0] == 2) else { return }
+        let usage = UInt16(bytes[bytes.count - 2]) | UInt16(bytes[bytes.count - 1]) << 8
+        owner = usage == 0 ? nil : id
+        handleUsagePacket(usage)
     }
 
     func resetPressedState() {
+        owner = nil
         stopRepeatTimers()
         if let prev = activeUsage {
             activeUsage = nil
             onUsageReleased?(prev)
         }
-    }
-
-    private func launchLogProcess() {
-        guard !isStopped else { return }
-        terminateLogProcess()
-        didLogFirstReportLine = false
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        let predicate = "subsystem == \"com.apple.bluetooth\" AND process == \"BTLEServer\" AND eventMessage CONTAINS \"Updated input report\""
-        proc.arguments = [
-            "stream",
-            "--style", "compact",
-            "--level", "debug",
-            "--predicate", predicate
-        ]
-
-        let pipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = errPipe
-
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                return
-            }
-            DispatchQueue.main.async {
-                self?.consume(data: data)
-            }
-        }
-
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if !data.isEmpty,
-               let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty {
-                BridgeLogger.shared.log("log stream stderr: \(text)")
-            }
-        }
-
-        proc.terminationHandler = { [weak self] terminated in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.outputPipe?.fileHandleForReading.readabilityHandler = nil
-                self.errorPipe?.fileHandleForReading.readabilityHandler = nil
-                self.outputPipe = nil
-                self.errorPipe = nil
-                self.process = nil
-                self.onStatusChanged?(false)
-                if !self.isStopped {
-                    BridgeLogger.shared.log("log stream 进程退出(status=\(terminated.terminationStatus))，2 秒后重连")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                        self?.launchLogProcess()
-                    }
-                }
-            }
-        }
-
-        do {
-            try proc.run()
-            self.process = proc
-            self.outputPipe = pipe
-            self.errorPipe = errPipe
-            onStatusChanged?(true)
-            BridgeLogger.shared.log("已启动蓝牙按键日志流监听")
-        } catch {
-            BridgeLogger.shared.log("启动 /usr/bin/log stream 失败: \(error.localizedDescription)")
-            onStatusChanged?(false)
-        }
-    }
-
-    private func terminateLogProcess() {
-        outputPipe?.fileHandleForReading.readabilityHandler = nil
-        errorPipe?.fileHandleForReading.readabilityHandler = nil
-        outputPipe = nil
-        errorPipe = nil
-        if let proc = process, proc.isRunning {
-            proc.terminate()
-        }
-        process = nil
-    }
-
-    private func consume(data: Data) {
-        buffer.append(data)
-        while let newlineRange = buffer.firstRange(of: Data([0x0A])) {
-            let lineData = buffer.subdata(in: 0..<newlineRange.lowerBound)
-            buffer.removeSubrange(0..<newlineRange.upperBound)
-            if let line = String(data: lineData, encoding: .utf8) {
-                processLine(line)
-            }
-        }
-    }
-
-    private func processLine(_ line: String) {
-        if !didLogFirstReportLine && line.contains("Updated input report") {
-            didLogFirstReportLine = true
-            BridgeLogger.shared.log("日志流已接收到首条 BTLEServer 报文")
-        }
-
-        let nsLine = line as NSString
-        let range = NSRange(location: 0, length: nsLine.length)
-        guard let match = reportRegex.firstMatch(in: line, options: [], range: range),
-              match.numberOfRanges >= 2 else {
-            return
-        }
-
-        let hexStr = nsLine.substring(with: match.range(at: 1))
-        guard let rawBE = UInt16(hexStr, radix: 16) else { return }
-        let usage = ((rawBE & 0xFF00) >> 8) | ((rawBE & 0x00FF) << 8)
-        handleUsagePacket(usage)
     }
 
     private func handleUsagePacket(_ usage: UInt16) {
@@ -1231,6 +1388,7 @@ final class LogStreamMonitor {
                 guard let self, self.activeUsage == usage else { return }
                 self.stopRepeatTimers()
                 self.activeUsage = nil
+                self.owner = nil
                 self.onUsageReleased?(usage)
             }
         }
@@ -1249,6 +1407,10 @@ final class LogStreamMonitor {
 // MARK: - IMA-ADPCM Decoder & Speech Dictation
 
 final class IMAADPCMDecoder {
+    enum Codec: UInt8 {
+        case narrowband = 1, wideband = 2
+    }
+
     private static let indexTable: [Int] = [
         -1, -1, -1, -1, 2, 4, 6, 8,
         -1, -1, -1, -1, 2, 4, 6, 8
@@ -1267,17 +1429,67 @@ final class IMAADPCMDecoder {
 
     private var predictor = 0
     private var stepIndex = 0
-    private let gain: Float = 4.5
+    private var codec: Codec = .wideband
+    private var legacyFrameLength: Int?
+    private var pendingFrame = Data()
+    // 8 kHz 升采样用对称半带滤波器抑制镜像频率，七个采样的前瞻跨蓝牙包保留。
+    private static let midpoint: [Float] = [-0.0006311783, 0.0035354382, -0.010417469, 0.023978124,
+                                             -0.048502174, 0.09317811, -0.18999003, 0.62884917]
+    private var history = [Float](repeating: 0, count: 16)
+    private var head = 0, pendingNarrow = 0
 
-    func reset() {
+    func reset(codec: Codec = .wideband, legacyFrameLength: Int? = nil) {
+        self.codec = codec
+        self.legacyFrameLength = legacyFrameLength
+        pendingFrame.removeAll(keepingCapacity: true)
+        history = [Float](repeating: 0, count: 16)
+        head = 0
+        pendingNarrow = 0
         predictor = 0
         stepIndex = 0
     }
 
+    @discardableResult func synchronize(_ bytes: [UInt8]) -> [Float] {
+        if legacyFrameLength != nil, bytes.count == 3, bytes[0] == 0x0A {
+            pendingFrame.removeAll(keepingCapacity: true)
+            return []
+        }
+        guard bytes.count >= 7, bytes[0] == 0x0A, let codec = Codec(rawValue: bytes[1]),
+              bytes[6] < Self.stepTable.count else { return [] }
+        let tail = codec != self.codec ? finishAudio() : []
+        self.codec = codec
+        restorePredictor(high: bytes[4], low: bytes[5], index: bytes[6])
+        return tail
+    }
+
+    private func restorePredictor(high: UInt8, low: UInt8, index: UInt8) {
+        predictor = Int(Int16(bitPattern: UInt16(high) << 8 | UInt16(low)))
+        stepIndex = Int(index)
+    }
+
     func decode(_ data: Data) -> [Float] {
         var result: [Float] = []
-        result.reserveCapacity(data.count * 2)
+        result.reserveCapacity(data.count * (codec == .narrowband ? 4 : 2))
+        guard let length = legacyFrameLength else {
+            decodePayload(data, into: &result)
+            return result
+        }
+        guard length > 6 else { return result }
+        if data.count == length { pendingFrame.removeAll(keepingCapacity: true) }
+        pendingFrame.append(data)
+        while pendingFrame.count >= length {
+            let frame = pendingFrame.prefix(length)
+            let header = Array(frame.prefix(6))
+            if header[5] < Self.stepTable.count {
+                restorePredictor(high: header[3], low: header[4], index: header[5])
+                decodePayload(frame.dropFirst(6), into: &result)
+            }
+            pendingFrame.removeFirst(length)
+        }
+        return result
+    }
 
+    private func decodePayload(_ data: Data, into result: inout [Float]) {
         func stepSample(_ nibble: UInt8) {
             let step = Self.stepTable[stepIndex]
             var diff = step >> 3
@@ -1292,138 +1504,160 @@ final class IMAADPCMDecoder {
             predictor = max(-32768, min(32767, predictor))
             stepIndex += Self.indexTable[Int(nibble & 0x0F)]
             stepIndex = max(0, min(88, stepIndex))
-            let normalized = (Float(predictor) / 32768.0) * gain
-            result.append(max(-1.0, min(1.0, normalized)))
+            // Speech 接收固定 16 kHz，8 kHz 切换时也要保持语速和跨包连续性。
+            let sample = Float(predictor) / 32768
+            if codec == .narrowband { interpolate(sample, into: &result) }
+            else { result.append(sample) }
         }
 
         for byte in data {
+            stepSample(byte >> 4)
             stepSample(byte & 0x0F)
-            stepSample((byte >> 4) & 0x0F)
         }
-        return result
+    }
+
+    private func interpolate(_ sample: Float, into result: inout [Float]) {
+        history[head] = sample
+        head = (head + 1) & 15
+        guard pendingNarrow == 7 else { pendingNarrow += 1; return }
+        var mid: Float = 0
+        for i in Self.midpoint.indices {
+            mid += Self.midpoint[i] * (history[(head + i) & 15] + history[(head + 15 - i) & 15])
+        }
+        result.append(max(-1, min(32767.0 / 32768, mid)))
+        result.append(history[(head + 8) & 15])
+    }
+
+    func finishAudio() -> [Float] {
+        guard pendingNarrow > 0 else { return [] }
+        var tail: [Float] = []
+        for _ in 0..<7 { interpolate(0, into: &tail) }
+        history = [Float](repeating: 0, count: 16)
+        head = 0
+        pendingNarrow = 0
+        return tail
     }
 }
 
 final class RemoteVoiceDictationManager {
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
+    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
     private let audioFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
-    private let decoder = IMAADPCMDecoder()
-
+    private lazy var qwen = QwenModelStore.libraryURL.map { QwenSpeech(libraryURL: $0) }
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private var latestTranscript = ""
     private var finishTimer: Timer?
-    private var completionHandler: ((String) -> Void)?
+    private var appleCompletion: ((SpeechOutput) -> Void)?
+    private var generation = 0
 
-    var onPartialText: ((String) -> Void)?
+    var enhanced: Bool {
+        QwenModel.preferred.available() != nil && QwenModelStore.libraryURL.map { FileManager.default.fileExists(atPath: $0.path) } == true
+    }
 
-    func beginSession(onReady: @escaping (Bool, String?) -> Void) {
-        let status = SFSpeechRecognizer.authorizationStatus()
-        switch status {
+    func prepare(onReady: @escaping (Bool, String?) -> Void) {
+        if enhanced { onReady(true, nil); return }
+        switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized:
-            startRecognitionTask()
-            onReady(true, nil)
+            if let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition { onReady(true, nil) }
+            else { onReady(false, "本机普通话听写不可用，请在偏好设置中下载增强模型") }
         case .notDetermined:
-            SFSpeechRecognizer.requestAuthorization { authStatus in
+            SFSpeechRecognizer.requestAuthorization { status in
                 DispatchQueue.main.async {
-                    if authStatus == .authorized {
-                        self.startRecognitionTask()
-                        onReady(true, nil)
-                    } else {
-                        onReady(false, "请在「系统设置 → 隐私与安全性 → 语音识别」中允许本应用")
-                    }
+                    onReady(false, status == .authorized ? "语音权限已开启，请再按语音键开始说话" : "请允许语音识别，或下载增强模型")
                 }
             }
-        default:
-            onReady(false, "语音识别权限未开启，请在系统设置中允许")
+        default: onReady(false, "请允许语音识别，或在偏好设置中下载增强模型")
         }
     }
 
-    private func startRecognitionTask() {
-        cancel()
-        decoder.reset()
-        latestTranscript = ""
+    static func makeOnDeviceRequest(terms: [String] = []) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        request.contextualStrings = terms
+        return request
+    }
 
-        guard let recognizer, recognizer.isAvailable else {
-            BridgeLogger.shared.log("语音识别服务当前不可用")
-            return
+    func recognize(_ samples: [Float], terms: [String], preview: Progress?, completion: @escaping (SpeechOutput) -> Void) {
+        if let model = QwenModel.preferred.available(), let qwen {
+            let epoch = generation
+            qwen.transcribe(samples, model: model, terms: terms, preview: preview) { [weak self] output in
+                guard let self, self.generation == epoch, preview?.isCancelled != true else { completion(.failed("听写已取消")); return }
+                if case .failed = output, self.canUseApple {
+                    self.recognizeWithApple(samples, terms: terms, preview: preview, completion: completion)
+                } else { completion(output) }
+            }
+        } else { recognizeWithApple(samples, terms: terms, preview: preview, completion: completion) }
+    }
+
+    func warmUp() {
+        if let model = QwenModel.preferred.available() { qwen?.warmUp(model) }
+    }
+
+    func retry(_ samples: [Float], prompt: String) async -> SpeechOutput {
+        guard let model = QwenModel.preferred.available(), let qwen else { return .failed("请先在偏好设置中下载或修复增强模型") }
+        return await withCheckedContinuation { continuation in
+            qwen.transcribe(samples, model: model, prompt: prompt) { continuation.resume(returning: $0) }
         }
+    }
 
-        let req = SFSpeechAudioBufferRecognitionRequest()
-        req.shouldReportPartialResults = true
-        req.taskHint = .dictation
-        self.request = req
+    private var canUseApple: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized && recognizer?.isAvailable == true && recognizer?.supportsOnDeviceRecognition == true
+    }
 
-        self.task = recognizer.recognitionTask(with: req) { [weak self] result, error in
-            guard let self else { return }
-            if let result {
-                let text = result.bestTranscription.formattedString
-                self.latestTranscript = text
-                DispatchQueue.main.async {
-                    self.onPartialText?(text)
-                }
-                if result.isFinal {
-                    self.completeIfWaiting()
-                }
-            } else if error != nil {
-                self.completeIfWaiting()
+    private func recognizeWithApple(_ samples: [Float], terms: [String], preview: Progress?, completion: @escaping (SpeechOutput) -> Void) {
+        guard canUseApple, let recognizer else { completion(.failed("本机语音识别不可用")); return }
+        guard !samples.isEmpty else { completion(.text("")); return }
+        let count = AVAudioFrameCount(samples.count)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: count),
+              let channel = buffer.floatChannelData?[0] else { completion(.failed("无法准备音频")); return }
+        buffer.frameLength = count
+        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
+        let req = Self.makeOnDeviceRequest(terms: terms)
+        request = req
+        appleCompletion = completion
+        preview?.cancellationHandler = { [weak self, weak req] in
+            DispatchQueue.main.async {
+                guard let self, let req, self.request === req else { return }
+                self.finishApple(.failed("听写已取消"))
             }
         }
-    }
-
-    func appendADPCM(_ data: Data) {
-        guard let request else { return }
-        let samples = decoder.decode(data)
-        guard !samples.isEmpty else { return }
-        let frameCount = AVAudioFrameCount(samples.count)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: frameCount) else { return }
-        buffer.frameLength = frameCount
-        if let channel = buffer.floatChannelData?[0] {
-            samples.withUnsafeBufferPointer { ptr in
-                if let base = ptr.baseAddress {
-                    channel.update(from: base, count: samples.count)
-                }
+        task = recognizer.recognitionTask(with: req) { [weak self, weak req] result, error in
+            DispatchQueue.main.async {
+                guard let self, let req, self.request === req else { return }
+                if error != nil { self.finishApple(.failed("系统听写中断，未输入未确认的文字")) }
+                else if let result, result.isFinal { self.finishApple(.text(result.bestTranscription.formattedString)) }
             }
         }
-        request.append(buffer)
-    }
-
-    func finishSession(completion: @escaping (String) -> Void) {
-        self.completionHandler = completion
-        request?.endAudio()
-        finishTimer?.invalidate()
-        finishTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: false) { [weak self] _ in
-            self?.completeIfWaiting()
+        req.append(buffer)
+        req.endAudio()
+        // 中文句尾和同音词可能在最终回调中才校正，超时仅用于识别服务失去响应。
+        finishTimer = Timer(timeInterval: max(5, Double(count) / 16000 + 3), repeats: false) { [weak self] _ in
+            self?.finishApple(.failed("系统听写未返回最终结果"))
         }
+        if let finishTimer { RunLoop.main.add(finishTimer, forMode: .common) }
     }
 
-    private func completeIfWaiting() {
-        guard let handler = completionHandler else { return }
-        completionHandler = nil
+    func cancel() { generation += 1; finishApple(.failed("听写已取消")) }
+
+    private func finishApple(_ result: SpeechOutput) {
         finishTimer?.invalidate()
         finishTimer = nil
-        let finalText = latestTranscript
-        cancel()
-        DispatchQueue.main.async {
-            handler(finalText)
-        }
-    }
-
-    func cancel() {
-        finishTimer?.invalidate()
-        finishTimer = nil
-        completionHandler = nil
-        request?.endAudio()
         request = nil
         task?.cancel()
         task = nil
+        let completion = appleCompletion
+        appleCompletion = nil
+        completion?(result)
     }
 }
 
 // MARK: - CoreBluetooth Voice Button Monitor
 
 final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    private let targetUUID = UUID(uuidString: "6187539C-5028-4ECD-2DD1-5F4FC38A19AB")!
+    private let deviceInfoUUID = CBUUID(string: "180A")
+    private let pnpUUID = CBUUID(string: "2A50")
     private let voiceServiceUUID = CBUUID(string: "AB5E0001-5A21-4F05-BC7D-AF01F617B664")
     private let voiceTXCharUUID = CBUUID(string: "AB5E0002-5A21-4F05-BC7D-AF01F617B664")
     private let voiceRXCharUUID = CBUUID(string: "AB5E0003-5A21-4F05-BC7D-AF01F617B664")
@@ -1434,135 +1668,337 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
     private var txChar: CBCharacteristic?
     private var isVoicePressed = false
     private var reconnectWorkItem: DispatchWorkItem?
+    private var connectionDeadline: DispatchWorkItem?
+    private var attempted = Set<UUID>()
+    private var incompatible = Set<UUID>()
+    private var running = false
+    private var voiceReady = false {
+        didSet { if voiceReady != oldValue { onConnectionChanged?(voiceReady) } }
+    }
+    private let decoder = IMAADPCMDecoder()
+    private var capabilitiesRequested = false
+    private var usesVersionOne = false
+    private var legacyCodec = IMAADPCMDecoder.Codec.narrowband
+    private var requestedLegacyCodec: IMAADPCMDecoder.Codec?
+    private var legacyFrameLength: Int?
+    private var usesStartSearch = true
+    private var activeStreamID: UInt8?
+    private var openingMicrophone = false
+    private var extendTimer: Timer?
+    private var drainTimeout: DispatchWorkItem?
+    private var onDrained: (() -> Void)?
 
     var onVoicePressed: (() -> Void)?
     var onVoiceReleased: (() -> Void)?
-    var onAudioData: ((Data) -> Void)?
+    var onAudioSamples: (([Float]) -> Void)?
+    var onStreamEnded: (() -> Void)?
+    var onConnectionChanged: ((Bool) -> Void)?
 
     func start() {
+        running = true
         if central == nil {
             central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
-        }
+        } else { connectIfAvailable() }
     }
 
     func stop() {
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = nil
-        if let p = peripheral {
-            central?.cancelPeripheralConnection(p)
-        }
-        peripheral = nil
-        isVoicePressed = false
+        running = false
+        clearConnection()
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        switch central.state {
-        case .poweredOn:
+        guard running else { return }
+        if central.state == .poweredOn {
             connectIfAvailable()
-        case .unauthorized:
-            BridgeLogger.shared.log("蓝牙权限未授权：语音键暂不可用（不影响其它 14 个按键）")
-        case .poweredOff, .unsupported, .resetting, .unknown:
-            break
-        @unknown default:
-            break
+        } else {
+            clearConnection()
+            attempted.removeAll()
+            incompatible.removeAll()
+            if central.state == .unauthorized { BridgeLogger.shared.log("蓝牙权限未授权：语音键暂不可用（不影响其它 14 个按键）") }
         }
     }
 
     private func connectIfAvailable() {
-        guard let central, central.state == .poweredOn else { return }
-        if let known = central.retrievePeripherals(withIdentifiers: [targetUUID]).first {
-            peripheral = known
-            known.delegate = self
-            central.connect(known, options: nil)
+        guard running, peripheral == nil, let central, central.state == .poweredOn else { return }
+        // 仅尝试系统当前已连接的设备，配对历史中的离线遥控器不会阻塞替换设备。
+        var candidates = central.retrieveConnectedPeripherals(withServices: [voiceServiceUUID])
+        let hidRemotes = central.retrieveConnectedPeripherals(withServices: [CBUUID(string: "1812")])
+        for remote in hidRemotes where ChromecastRemote.matchesName(remote.name) && !candidates.contains(remote) {
+            candidates.append(remote)
+        }
+        let live = Set(candidates.map(\.identifier))
+        incompatible.formIntersection(live)
+        attempted.formIntersection(live)
+        let next = ChromecastRemote.nextCandidate(candidates.map { ($0.identifier, $0.name) }, excluding: incompatible.union(attempted))
+        guard let remote = candidates.first(where: { $0.identifier == next }) else {
+            attempted.removeAll()
+            scheduleReconnect(after: 4)
             return
         }
-        let connected = central.retrieveConnectedPeripherals(withServices: [voiceServiceUUID])
-        if let found = connected.first(where: { $0.identifier == targetUUID }) ?? connected.first {
-            peripheral = found
-            found.delegate = self
-            central.connect(found, options: nil)
-            return
+        attempted.insert(remote.identifier)
+        peripheral = remote
+        remote.delegate = self
+        let deadline = DispatchWorkItem { [weak self, weak remote] in
+            guard let self, let remote, self.peripheral === remote else { return }
+            self.tryNext(remote)
         }
-        scheduleReconnect()
+        connectionDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: deadline)
+        central.connect(remote, options: nil)
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(after delay: TimeInterval) {
+        guard running, central?.state == .poweredOn else { return }
         reconnectWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.connectIfAvailable()
-        }
+        let item = DispatchWorkItem { [weak self] in self?.connectIfAvailable() }
         reconnectWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func clearConnection() {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        connectionDeadline?.cancel()
+        connectionDeadline = nil
+        let previous = peripheral
+        peripheral = nil
+        previous?.delegate = nil
+        if let previous, central?.state == .poweredOn, previous.state != .disconnected {
+            central?.cancelPeripheralConnection(previous)
+        }
+        voiceReady = false
+        resetAudioConnection()
+    }
+
+    private func tryNext(_ remote: CBPeripheral, incompatibleDevice: Bool = false) {
+        guard remote === peripheral else { return }
+        if incompatibleDevice { incompatible.insert(remote.identifier) }
+        clearConnection()
+        scheduleReconnect(after: 0.2)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        BridgeLogger.shared.log("CoreBluetooth 已连接遥控器语音服务")
-        peripheral.discoverServices([voiceServiceUUID])
+        guard peripheral === self.peripheral else { return }
+        peripheral.discoverServices([voiceServiceUUID, deviceInfoUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        isVoicePressed = false
-        scheduleReconnect()
+        tryNext(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        scheduleReconnect()
+        tryNext(peripheral)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let services = peripheral.services else { return }
-        for service in services where service.uuid == voiceServiceUUID {
-            peripheral.discoverCharacteristics([voiceTXCharUUID, voiceRXCharUUID, voiceControlCharUUID], for: service)
+        guard peripheral === self.peripheral else { return }
+        guard error == nil, let services = peripheral.services else { tryNext(peripheral); return }
+        guard services.contains(where: { $0.uuid == voiceServiceUUID }) else {
+            tryNext(peripheral, incompatibleDevice: true)
+            return
         }
+        if let info = services.first(where: { $0.uuid == deviceInfoUUID }) {
+            peripheral.discoverCharacteristics([pnpUUID], for: info)
+        } else { verifyIdentity(of: peripheral, pnp: nil) }
+    }
+
+    private func verifyIdentity(of remote: CBPeripheral, pnp: Data?) {
+        let matches = pnp.map(ChromecastRemote.matchesPnP) ?? ChromecastRemote.matchesName(remote.name)
+        guard matches, let service = remote.services?.first(where: { $0.uuid == voiceServiceUUID }) else {
+            tryNext(remote, incompatibleDevice: true)
+            return
+        }
+        remote.discoverCharacteristics([voiceTXCharUUID, voiceRXCharUUID, voiceControlCharUUID], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard let chars = service.characteristics else { return }
-        for char in chars {
-            if char.uuid == voiceTXCharUUID {
-                txChar = char
-                let writeType: CBCharacteristicWriteType = char.properties.contains(.write) ? .withResponse : .withoutResponse
-                peripheral.writeValue(Data([0x0A, 0x01, 0x00, 0x00, 0x03]), for: char, type: writeType)
-            } else if char.uuid == voiceRXCharUUID {
-                peripheral.setNotifyValue(true, for: char)
-                BridgeLogger.shared.log("已订阅遥控器麦克风音频通道 (AB5E0003)")
-            } else if char.uuid == voiceControlCharUUID {
-                peripheral.setNotifyValue(true, for: char)
-                BridgeLogger.shared.log("已订阅遥控器语音按键通知 (AB5E0004)")
+        guard peripheral === self.peripheral else { return }
+        guard error == nil, let chars = service.characteristics else { tryNext(peripheral); return }
+        if service.uuid == deviceInfoUUID {
+            if let pnp = chars.first(where: { $0.uuid == pnpUUID }) { peripheral.readValue(for: pnp) }
+            else { verifyIdentity(of: peripheral, pnp: nil) }
+            return
+        }
+        guard service.uuid == voiceServiceUUID,
+              let tx = chars.first(where: { $0.uuid == voiceTXCharUUID }),
+              tx.properties.contains(.write) || tx.properties.contains(.writeWithoutResponse),
+              let rx = chars.first(where: { $0.uuid == voiceRXCharUUID }),
+              let control = chars.first(where: { $0.uuid == voiceControlCharUUID }) else {
+            tryNext(peripheral, incompatibleDevice: true)
+            return
+        }
+        txChar = tx
+        for char in [rx, control] where !char.isNotifying { peripheral.setNotifyValue(true, for: char) }
+        requestCapabilities(for: service)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        guard error == nil, characteristic.isNotifying, let service = characteristic.service else { tryNext(peripheral); return }
+        requestCapabilities(for: service)
+    }
+
+    private func requestCapabilities(for service: CBService) {
+        guard !capabilitiesRequested, txChar != nil, let chars = service.characteristics,
+              chars.contains(where: { $0.uuid == voiceRXCharUUID && $0.isNotifying }),
+              chars.contains(where: { $0.uuid == voiceControlCharUUID && $0.isNotifying }) else { return }
+        capabilitiesRequested = true
+        sendCommand([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03])
+        connectionDeadline?.cancel()
+        connectionDeadline = nil
+        voiceReady = true
+    }
+
+    private func sendCommand(_ bytes: [UInt8]) {
+        guard let peripheral, let txChar else { return }
+        let writeType: CBCharacteristicWriteType = txChar.properties.contains(.write) ? .withResponse : .withoutResponse
+        peripheral.writeValue(Data(bytes), for: txChar, type: writeType)
+    }
+
+    func startMicrophone() -> Bool {
+        guard voiceReady, peripheral?.state == .connected, txChar != nil else { return false }
+        if activeStreamID == nil && !openingMicrophone {
+            openingMicrophone = true
+            requestedLegacyCodec = usesVersionOne ? nil : legacyCodec
+            decoder.reset(codec: usesVersionOne ? .wideband : legacyCodec, legacyFrameLength: legacyFrameLength)
+            sendCommand(usesVersionOne ? [0x0C, 0x01] : [0x0C, 0x00, legacyCodec.rawValue])
+        }
+        if extendTimer == nil {
+            extendTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                guard let self, self.usesVersionOne, let id = self.activeStreamID else { return }
+                self.sendCommand([0x0E, id])
             }
         }
+        return true
     }
 
-    func startMicrophone() {
-        guard let peripheral, let txChar else { return }
-        let writeType: CBCharacteristicWriteType = txChar.properties.contains(.write) ? .withResponse : .withoutResponse
-        peripheral.writeValue(Data([0x0C, 0x00, 0x01]), for: txChar, type: writeType)
+    func stopMicrophone(completion: @escaping () -> Void) {
+        extendTimer?.invalidate()
+        extendTimer = nil
+        drainTimeout?.cancel()
+        drainTimeout = nil
+        onDrained = completion
+        guard activeStreamID != nil || openingMicrophone else {
+            finishDraining()
+            return
+        }
+        sendCommand(usesVersionOne ? [0x0D, activeStreamID ?? 0] : [0x0D])
+        // 等遥控器送完尾包再结束识别。部分兼容固件不会确认关闭。
+        let timeout = DispatchWorkItem { [weak self] in self?.finishDraining() }
+        drainTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: timeout)
     }
 
-    func stopMicrophone() {
-        guard let peripheral, let txChar else { return }
-        let writeType: CBCharacteristicWriteType = txChar.properties.contains(.write) ? .withResponse : .withoutResponse
-        peripheral.writeValue(Data([0x0D]), for: txChar, type: writeType)
+    private func finishDraining() {
+        drainTimeout?.cancel()
+        drainTimeout = nil
+        openingMicrophone = false
+        activeStreamID = nil
+        deliverDecoderTail()
+        onAudioSamples = nil
+        let completion = onDrained
+        onDrained = nil
+        completion?()
+    }
+
+    private func deliverDecoderTail() {
+        let tail = decoder.finishAudio()
+        if !tail.isEmpty { onAudioSamples?(tail) }
+    }
+
+    private func resetAudioConnection() {
+        extendTimer?.invalidate()
+        extendTimer = nil
+        txChar = nil
+        capabilitiesRequested = false
+        usesVersionOne = false
+        legacyCodec = .narrowband
+        requestedLegacyCodec = nil
+        usesStartSearch = true
+        legacyFrameLength = nil
+        isVoicePressed = false
+        activeStreamID = nil
+        openingMicrophone = false
+        if onDrained != nil {
+            finishDraining()
+        } else if onAudioSamples != nil {
+            deliverDecoderTail()
+            onAudioSamples = nil
+            onStreamEnded?()
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard let data = characteristic.value else { return }
-        if characteristic.uuid == voiceRXCharUUID {
-            onAudioData?(data)
+        guard peripheral === self.peripheral else { return }
+        if characteristic.uuid == pnpUUID {
+            guard error == nil, let data = characteristic.value else { tryNext(peripheral); return }
+            verifyIdentity(of: peripheral, pnp: data)
             return
         }
-        guard characteristic.uuid == voiceControlCharUUID else { return }
+        guard voiceReady, error == nil, let data = characteristic.value else { return }
+        receive(data, from: characteristic.uuid)
+    }
+
+    func receive(_ data: Data, from characteristic: CBUUID) {
+        if characteristic == voiceRXCharUUID {
+            onAudioSamples?(decoder.decode(data))
+            return
+        }
+        guard characteristic == voiceControlCharUUID else { return }
         let bytes = [UInt8](data)
-        if bytes.count >= 3 && bytes[0] == 0x04 && bytes[1] == 0x03 && bytes[2] == 0x02 {
-            if !isVoicePressed {
-                isVoicePressed = true
-                onVoicePressed?()
+        switch bytes.first {
+        case 0x0B where bytes.count >= 9:
+            usesVersionOne = bytes[1] == 1
+            usesStartSearch = usesVersionOne && bytes[4] == 0
+            if !usesVersionOne, bytes[1] == 0, bytes[2] == 4 {
+                usesStartSearch = true
+                legacyCodec = bytes[4] & 2 == 0 ? .narrowband : .wideband
+                let length = Int(bytes[5]) << 8 | Int(bytes[6])
+                legacyFrameLength = length > 6 ? length : nil
             }
-        } else if bytes.count >= 2 && bytes[0] == 0x00 && bytes[1] == 0x02 {
-            if isVoicePressed {
-                isVoicePressed = false
+        case 0x04:
+            openingMicrophone = false
+            if bytes.count >= 3, let codec = IMAADPCMDecoder.Codec(rawValue: bytes[2]) {
+                let id: UInt8 = bytes.count >= 4 ? bytes[3] : (bytes[1] == 0 ? 0 : 0xFF)
+                if bytes[1] == 3 && isVoicePressed && activeStreamID == id { return }
+                if onDrained != nil && bytes[1] != 0 { finishDraining() }
+                usesVersionOne = true
+                legacyFrameLength = nil
+                activeStreamID = id
+                decoder.reset(codec: codec)
+                if bytes[1] == 3 {
+                    isVoicePressed = true
+                    onVoicePressed?()
+                } else if bytes[1] == 1 {
+                    onVoicePressed?()
+                }
+            } else if bytes.count == 1 {
+                activeStreamID = 0
+                decoder.reset(codec: requestedLegacyCodec ?? legacyCodec, legacyFrameLength: legacyFrameLength)
+            }
+        case 0x0A:
+            let tail = decoder.synchronize(bytes)
+            if !tail.isEmpty { onAudioSamples?(tail) }
+        case 0x08 where usesStartSearch:
+            onVoicePressed?()
+        case 0x00:
+            deliverDecoderTail()
+            activeStreamID = nil
+            openingMicrophone = false
+            let released = bytes.count >= 2 && bytes[1] == 2 && isVoicePressed
+            isVoicePressed = false
+            if onDrained != nil {
+                finishDraining()
+            } else if released {
                 onVoiceReleased?()
+            } else if bytes.count < 2 || bytes[1] != 4 {
+                onStreamEnded?()
             }
+        case 0x0C where openingMicrophone:
+            openingMicrophone = false
+            onStreamEnded?()
+        default:
+            break
         }
     }
 }
@@ -1572,12 +2008,22 @@ final class VoiceButtonMonitor: NSObject, CBCentralManagerDelegate, CBPeripheral
 final class BridgeViewModel: ObservableObject {
     @Published var isAccessibilityTrusted = false
     @Published var isForwardingEnabled = true
-    @Published var isStreamRunning = false
+    @Published var keyState = RemoteKeyState.disconnected
+    @Published var voiceConnected = false
+    var connectionText: String {
+        switch keyState {
+        case .ready: return voiceConnected ? "遥控器已连接" : "按键已连接"
+        case .needsPermission: return voiceConnected ? "语音已连接 · 按键需输入监控权限" : "按键需输入监控权限"
+        case .unavailable: return voiceConnected ? "语音已连接 · 按键不可用" : "遥控器按键不可用"
+        case .disconnected: return voiceConnected ? "语音已连接" : "遥控器未连接"
+        }
+    }
     @Published var isMouseMode = true
     @Published var lastSignalSummary = "按下遥控器任意键即可实时查看响应"
     @Published var keymap: [String: KeyMapping] = [:]
 
     var onRequestAccessibility: (() -> Void)?
+    var onRequestInputMonitoring: (() -> Void)?
     var onToggleForwarding: (() -> Void)?
     var onToggleMouseMode: (() -> Void)?
     var onPresetSelected: ((String, ActionPreset) -> Void)?
@@ -1675,6 +2121,97 @@ private struct RemoteKeySection: Identifiable {
     let id: String
     let title: String
     let codes: [String]
+}
+
+struct QwenModelSettings: View {
+    @AppStorage(QwenModel.preferenceKey) private var preferred = QwenModel.recommended
+    @ObservedObject private var fast = QwenModelStore.fast
+    @ObservedObject private var accurate = QwenModelStore.accurate
+    var configureVoiceKey: (() -> Void)?
+
+    var body: some View {
+        let active = preferred.available { $0 == .accurate ? accurate.installed && !accurate.needsRepair : fast.installed && !fast.needsRepair }
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("听写模型", selection: $preferred) {
+                Text(QwenModel.accurate.title).tag(QwenModel.accurate)
+                Text(QwenModel.fast.title).tag(QwenModel.fast)
+            }
+            .pickerStyle(.segmented)
+            QwenDownloadView(store: preferred == .accurate ? accurate : fast, activeModel: active, configureVoiceKey: configureVoiceKey)
+                .id(preferred)
+        }
+    }
+}
+
+struct QwenDownloadView: View {
+    @ObservedObject var store: QwenModelStore
+    var activeModel: QwenModel?
+    var configureVoiceKey: (() -> Void)?
+    @State private var confirmDiscard = false
+
+    private func bytes(_ value: Int) -> String {
+        value == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .decimal)
+    }
+
+    private var status: String {
+        switch store.phase {
+        case .idle: return ""
+        case .preparing: return "正在检查本机文件"
+        case .transferring(let source): return "正在下载 · \(source)"
+        case .waiting(let message), .failed(let message): return message
+        case .verifying(let name): return name == "model.safetensors" ? "正在校验模型权重" : "正在校验 \(name)"
+        case .installing: return "正在启用模型"
+        case .pausing: return "正在保存进度"
+        case .paused: return "已暂停，进度已保存"
+        }
+    }
+
+    private var details: String {
+        var text = "\(store.received * 100 / store.total)% · \(bytes(store.received)) / \(bytes(store.total))"
+        if let rate = store.bytesPerSecond, rate >= 1, store.received < store.total {
+            let seconds = Int(ceil(Double(store.total - store.received) / rate))
+            let time = seconds < 60 ? "\(seconds) 秒" : "\((seconds + 59) / 60) 分钟"
+            text += " · \(bytes(Int(rate)))/s · 约 \(time)"
+        }
+        return text
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(store.needsRepair ? "所选模型需要修复" : activeModel.map { "当前听写 · \($0.title)" } ?? "当前听写 · Apple 本机识别")
+                if let configureVoiceKey { Button("将语音键用于听写", action: configureVoiceKey) }
+                Spacer()
+                if store.active {
+                    Button("暂停") { store.pause() }
+                        .disabled(store.phase == .pausing || store.phase == .installing)
+                } else {
+                    if store.hasSavedDownload {
+                        Button("清除下载…") { confirmDiscard = true }
+                    }
+                    Button(store.hasSavedDownload ? "继续下载" : (store.installed || store.needsRepair ? "校验并修复" : "下载增强模型（\(bytes(store.total))）")) {
+                        store.install()
+                    }
+                }
+            }
+            if store.phase != .idle {
+                ProgressView(value: Double(store.received), total: Double(store.total))
+                    .accessibilityLabel("模型下载进度")
+                HStack(alignment: .firstTextBaseline) {
+                    Text(status).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    Text(details).monospacedDigit()
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .controlSize(.small)
+        .alert("清除未完成的模型下载？", isPresented: $confirmDiscard) {
+            Button("保留进度", role: .cancel) {}
+            Button("清除下载", role: .destructive) { store.discard() }
+        } message: { Text("下次需要重新下载已清除的部分。") }
+    }
 }
 
 struct SettingsRootView: View {
@@ -1825,8 +2362,8 @@ struct SettingsRootView: View {
 
                     HStack(spacing: 8) {
                         statusPill(
-                            color: model.isStreamRunning ? .green : .orange,
-                            text: model.isStreamRunning ? "遥控器已连接" : "正在连接遥控器"
+                            color: model.keyState == .ready || model.voiceConnected ? .green : .orange,
+                            text: model.connectionText
                         )
                         statusPill(
                             color: model.isAccessibilityTrusted ? .blue : .orange,
@@ -1837,6 +2374,10 @@ struct SettingsRootView: View {
 
                 Spacer()
 
+                if model.keyState == .needsPermission {
+                    Button("授权输入监控") { model.onRequestInputMonitoring?() }
+                        .controlSize(.small)
+                }
                 if !model.isAccessibilityTrusted {
                     Button("前往授权") {
                         model.onRequestAccessibility?()
@@ -1847,6 +2388,14 @@ struct SettingsRootView: View {
                 }
             }
 
+            Divider().opacity(0.42)
+            VStack(alignment: .leading, spacing: 6) {
+                if QwenModelStore.libraryURL.map({ FileManager.default.fileExists(atPath: $0.path) }) == true {
+                    let preset = KeymapStore.presets.first { $0.type == "remote_dictation" && model.keymap["voice"]?.type.lowercased() != "remote_dictation" }
+                    QwenModelSettings(configureVoiceKey: preset.map { item in { model.onPresetSelected?("voice", item) } })
+                }
+                DictationVocabularySettings()
+            }
             Divider().opacity(0.42)
 
             HStack(spacing: 18) {
@@ -2082,6 +2631,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let statusMenuItem = NSMenuItem(title: "正在连接遥控器...", action: nil, keyEquivalent: "")
     private let lastKeyMenuItem = NSMenuItem(title: "最近操作：暂无", action: nil, keyEquivalent: "")
+    private lazy var recoverDictationItem = NSMenuItem(title: "复制未确认输入的听写", action: #selector(copyUnconfirmedDictation), keyEquivalent: "")
+    private lazy var retryDictationItem = NSMenuItem(title: "常用词重识别上一句…", action: #selector(retryLastDictation), keyEquivalent: "")
     private lazy var enabledMenuItem = NSMenuItem(title: "启用遥控器控制", action: #selector(toggleEnabled), keyEquivalent: "")
     private lazy var mouseModeMenuItem = NSMenuItem(title: "飞鼠鼠标模式", action: #selector(toggleMouseModeAction), keyEquivalent: "m")
     private lazy var accessibilityMenuItem = NSMenuItem(title: "授予辅助功能权限...", action: #selector(requestAccessibility), keyEquivalent: "")
@@ -2096,18 +2647,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keymap: [String: KeyMapping] = [:]
     private var isForwardingEnabled = true
     private var isMouseMode = true
-    private var isStreamRunning = false
     private var lastTrustedState: Bool?
-    private let logMonitor = LogStreamMonitor()
+    private let keyMonitor = RemoteKeyMonitor()
     private let voiceMonitor = VoiceButtonMonitor()
     private let dictationManager = RemoteVoiceDictationManager()
-    private var isDictating = false
+    private lazy var dictation = DictationPipeline(decode: dictationManager.recognize)
+    private enum DictationPhase { case idle, authorizing, recording, draining }
+    private var dictationPhase = DictationPhase.idle
     private var dictationStartDate: Date?
+    private var queuedDictationPress: Date?
+    private var consumingDictationBack = false
+    private var lastAudioAt = Date()
+    private var dictationGeneration = 0
+    private var inputGeneration = 0
+    private var pendingInput: Task<Void, Never>?
+    private struct RecentDictation {
+        let turn: Int
+        let segments: [DictationSegment]
+        var original: String
+        var insertion: DictationTarget.Insertion?
+        var lastPrompt: String?
+        var candidate: String?
+    }
+    private var recent: RecentDictation?
+    private var retryTask: Task<Void, Never>?
+    private var deliveringTurn: Int?
+    private var vocabulary: DictationVocabulary {
+        DictationVocabulary(UserDefaults.standard.string(forKey: DictationVocabulary.key) ?? DictationVocabulary.initial)
+    }
+    private var unconfirmedText: [String] = []
     private var dictationTimeoutTimer: Timer?
     private var accessibilityPollTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        _ = QwenModelStore.fast
+        _ = QwenModelStore.accurate
         keymap = KeymapStore.loadOrCreate()
 
         setupMenuBar()
@@ -2121,14 +2696,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modeHUD.show(message: "🖱 鼠标模式已开启（方向键移光标 · OK 左键 · 返回右键 · 按右下角信号源键切普通模式）")
 
         accessibilityPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.keyMonitor.retryAfterPermissionChange()
             self?.refreshStatusUI()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         accessibilityPollTimer?.invalidate()
+        cancelDictation()
         mouseController.stopMoving()
-        logMonitor.stop()
+        keyMonitor.stop()
         voiceMonitor.stop()
         BridgeLogger.shared.log("ChromecastRemoteBridge 已退出")
     }
@@ -2138,6 +2715,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusBarIcon()
 
         let menu = NSMenu()
+        recoverDictationItem.target = self
+        recoverDictationItem.isHidden = true
+        retryDictationItem.target = self
+        retryDictationItem.isHidden = true
         statusMenuItem.isEnabled = false
         statusMenuItem.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: nil)
         lastKeyMenuItem.isEnabled = false
@@ -2189,6 +2770,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(statusMenuItem)
         menu.addItem(lastKeyMenuItem)
+        menu.addItem(retryDictationItem)
+        menu.addItem(recoverDictationItem)
         menu.addItem(.separator())
         menu.addItem(openSettingsItem)
         menu.addItem(mouseModeMenuItem)
@@ -2207,6 +2790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewModel.onRequestAccessibility = { [weak self] in
             self?.requestAccessibility()
         }
+        viewModel.onRequestInputMonitoring = { [weak self] in self?.requestInputMonitoring() }
         viewModel.onToggleForwarding = { [weak self] in
             self?.toggleEnabled()
         }
@@ -2234,19 +2818,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupMonitors() {
-        logMonitor.onStatusChanged = { [weak self] running in
-            self?.isStreamRunning = running
+        keyMonitor.onStatusChanged = { [weak self] state in
+            self?.viewModel.keyState = state
             self?.refreshStatusUI()
         }
 
-        logMonitor.onUsageReceived = { [weak self] usage, isRepeat in
+        keyMonitor.onUsageReceived = { [weak self] usage, isRepeat in
             self?.handleHIDUsage(usage, isRepeat: isRepeat)
         }
 
-        logMonitor.onUsageReleased = { [weak self] usage in
+        keyMonitor.onUsageReleased = { [weak self] usage in
             self?.handleHIDUsageRelease(usage)
         }
 
+        voiceMonitor.onConnectionChanged = { [weak self] ready in
+            self?.viewModel.voiceConnected = ready
+            self?.refreshStatusUI()
+        }
         voiceMonitor.onVoicePressed = { [weak self] in
             self?.handleVoiceButton()
         }
@@ -2255,25 +2843,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleVoiceButtonRelease()
         }
 
-        voiceMonitor.onAudioData = { [weak self] data in
-            guard let self, self.isDictating else { return }
-            self.dictationManager.appendADPCM(data)
+        voiceMonitor.onStreamEnded = { [weak self] in
+            self?.stopRemoteDictation()
         }
 
-        dictationManager.onPartialText = { [weak self] text in
-            guard let self, self.isDictating else { return }
-            self.voiceOverlay.updateTranscript(text)
+        dictation.onPreview = { [weak self] text in
+            guard let self, self.dictationPhase == .recording else { return }
+            self.voiceOverlay.updateTranscript(text, stablePrefix: self.dictation.stablePrefix)
         }
 
         voiceOverlay.onFinishAndPaste = { [weak self] in
             self?.stopRemoteDictation()
         }
+        voiceOverlay.onCancel = { [weak self] in self?.cancelCurrentRecording() }
+        voiceOverlay.onRetry = { [weak self] in self?.retryLastDictation() }
+        voiceOverlay.onKeep = { [weak self] in
+            self?.cancelRetry()
+            self?.voiceOverlay.hideImmediately()
+        }
+        voiceOverlay.onReplace = { [weak self] in self?.replaceWithCandidate() }
+        voiceOverlay.onCopyCandidate = { [weak self] in
+            guard let self, let text = self.recent?.candidate else { return }
+            if self.copyDictation(text) { self.voiceOverlay.showNotice("已复制新结果") }
+            else { self.showCandidate(note: "复制失败，请重试") }
+        }
+        voiceOverlay.onCopy = { [weak self] text in
+            guard let self, let index = self.unconfirmedText.lastIndex(of: text), self.copyDictation(text) else { return }
+            self.unconfirmedText.remove(at: index)
+            self.recoverDictationItem.isHidden = self.unconfirmedText.isEmpty
+            self.voiceOverlay.hideImmediately()
+        }
 
-        logMonitor.start()
+        keyMonitor.start()
         voiceMonitor.start()
     }
 
     private func handleHIDUsage(_ usage: UInt16, isRepeat: Bool) {
+        if usage == 0x0224 {
+            if consumingDictationBack { return }
+            if !isRepeat, dictationPhase == .recording {
+                consumingDictationBack = true
+                cancelCurrentRecording()
+                return
+            }
+        }
         let codeKey = String(format: "0x%04X", usage)
         let defaultName = KeymapStore.orderedKeys.first(where: { $0.code == codeKey })?.defaultLabel ?? codeKey
         guard let mapping = keymap[codeKey] else {
@@ -2392,6 +3005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleHIDUsageRelease(_ usage: UInt16) {
+        if usage == 0x0224 { consumingDictationBack = false }
         if usage == 0x0042 || usage == 0x0043 || usage == 0x0044 || usage == 0x0045 {
             mouseController.stopMoving()
         }
@@ -2436,74 +3050,251 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleVoiceButtonRelease() {
-        guard let mapping = keymap["voice"],
-              mapping.type.lowercased() == "remote_dictation",
-              isDictating,
-              let start = dictationStartDate else {
-            return
-        }
+        guard keymap["voice"]?.type.lowercased() == "remote_dictation", let start = dictationStartDate else { return }
         // 按住超过 0.45 秒后松开：自动结束录音并上屏；短按则保持持续聆听直到再次按语音键
         if Date().timeIntervalSince(start) >= 0.45 {
-            stopRemoteDictation()
+            if dictationPhase == .authorizing { dictationStartDate = nil }
+            else { stopRemoteDictation() }
+        } else if dictationPhase == .recording {
+            // HTT 松键会关闭物理音频流；短按听写需要显式开启后续采集。
+            if !voiceMonitor.startMicrophone() { stopRemoteDictation() }
         }
     }
 
     private func toggleRemoteDictation() {
-        if isDictating {
-            stopRemoteDictation()
-        } else {
-            startRemoteDictation()
+        switch dictationPhase {
+        case .idle: startRemoteDictation()
+        case .recording: stopRemoteDictation()
+        case .authorizing: dictationStartDate = nil
+        case .draining: queuedDictationPress = queuedDictationPress == nil ? Date() : nil
         }
     }
 
-    private func startRemoteDictation() {
-        dictationManager.beginSession { [weak self] ready, errorMessage in
-            guard let self else { return }
-            guard ready else {
-                self.voiceOverlay.showFailed(errorMessage ?? "语音识别未授权")
-                BridgeLogger.shared.log("遥控器听写启动失败: \(errorMessage ?? "未授权")")
+    private func startRemoteDictation(at press: Date = Date()) {
+        guard isForwardingEnabled else { return }
+        guard SystemEventPoster.isAccessibilityTrusted() else {
+            voiceOverlay.showFailed("请先授予辅助功能权限，以便输入听写文字")
+            return
+        }
+        let destination = DictationTarget.capture()
+        cancelRetry()
+        dictationPhase = .authorizing
+        dictationStartDate = press
+        dictationGeneration += 1
+        let epoch = dictationGeneration
+        dictationManager.prepare { [weak self] ready, message in
+            guard let self, self.dictationGeneration == epoch, self.dictationPhase == .authorizing else { return }
+            guard ready, self.dictationStartDate != nil else {
+                let cancelled = self.dictationStartDate == nil
+                self.dictationPhase = .idle
+                self.dictationStartDate = nil
+                if !cancelled { self.voiceOverlay.showFailed(message ?? "遥控器麦克风未连接") }
                 return
             }
-            self.isDictating = true
-            self.dictationStartDate = Date()
-            self.voiceMonitor.startMicrophone()
+            let vocabulary = self.vocabulary
+            let terms = vocabulary.firstPassTerms(enabled: UserDefaults.standard.bool(forKey: DictationVocabulary.firstPassKey))
+            self.dictation.begin(keepingAudio: self.dictationManager.enhanced && vocabulary.prompt != nil, terms: terms) { [weak self] output, segments in
+                self?.completeRemoteDictation(output, segments: segments, to: destination, turn: epoch)
+            }
+            self.voiceMonitor.onAudioSamples = { [weak self] samples in
+                guard let self, !samples.isEmpty else { return }
+                self.lastAudioAt = Date()
+                self.voiceOverlay.updateLevels(samples)
+                self.dictation.append(samples)
+            }
+            guard self.voiceMonitor.startMicrophone() else {
+                self.voiceMonitor.onAudioSamples = nil
+                self.dictation.abandonUnopenedTurn()
+                self.dictationPhase = .idle
+                self.dictationStartDate = nil
+                self.voiceOverlay.showFailed("遥控器麦克风未连接")
+                return
+            }
+            self.dictationPhase = .recording
+            self.dictationManager.warmUp()
+            self.lastAudioAt = Date()
             self.voiceOverlay.showRecording()
             self.viewModel.lastSignalSummary = "遥控器麦克风 → 正在聆听..."
             self.lastKeyMenuItem.title = "最近按键：🎙 遥控器听写中"
             BridgeLogger.shared.log("开始遥控器麦克风听写")
-
-            self.dictationTimeoutTimer?.invalidate()
-            self.dictationTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: false) { [weak self] _ in
-                self?.stopRemoteDictation()
+            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+                guard let self, Date().timeIntervalSince(self.lastAudioAt) >= 8 else { return }
+                self.stopRemoteDictation()
             }
+            self.dictationTimeoutTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
         }
     }
 
     private func stopRemoteDictation() {
-        guard isDictating else { return }
-        isDictating = false
+        guard dictationPhase == .recording else { return }
+        dictationPhase = .draining
         dictationStartDate = nil
         dictationTimeoutTimer?.invalidate()
         dictationTimeoutTimer = nil
-        voiceMonitor.stopMicrophone()
         voiceOverlay.showFinalizing()
+        dictation.prepareToFinish()
+        voiceMonitor.stopMicrophone { [weak self] in self?.didDrainMicrophone(commit: true) }
+    }
 
-        dictationManager.finishSession { [weak self] text in
-            guard let self else { return }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                self.voiceOverlay.showFailed("未识别到语音内容")
-                self.viewModel.lastSignalSummary = "遥控器麦克风 → 未识别到内容"
-                BridgeLogger.shared.log("遥控器听写结束：未识别到内容")
-            } else {
-                self.voiceOverlay.hideImmediately()
-                SystemEventPoster.pasteText(trimmed)
-                self.voiceOverlay.showCompleted(trimmed)
-                self.viewModel.lastSignalSummary = "遥控器听写 → \(trimmed)"
-                BridgeLogger.shared.log("遥控器听写输入: \(trimmed)")
-            }
-            self.refreshStatusUI()
+    private func didDrainMicrophone(commit: Bool) {
+        guard dictationPhase == .draining else { return }
+        dictationPhase = .idle
+        if commit { dictation.finish() }
+        if let press = queuedDictationPress {
+            queuedDictationPress = nil
+            startRemoteDictation(at: press)
         }
+    }
+
+    private func cancelCurrentRecording() {
+        guard dictationPhase == .recording else { return }
+        dictationGeneration += 1
+        dictationPhase = .draining
+        dictationStartDate = nil
+        dictationTimeoutTimer?.invalidate()
+        dictationTimeoutTimer = nil
+        dictation.cancelCurrent()
+        voiceMonitor.onAudioSamples = nil
+        voiceOverlay.hideImmediately()
+        viewModel.lastSignalSummary = "已取消这次听写"
+        voiceMonitor.stopMicrophone { [weak self] in self?.didDrainMicrophone(commit: false) }
+        refreshStatusUI()
+    }
+
+    private func cancelDictation() {
+        let closing = dictationPhase == .recording || dictationPhase == .draining
+        dictationGeneration += 1
+        queuedDictationPress = nil
+        inputGeneration += 1
+        pendingInput?.cancel()
+        pendingInput = nil
+        deliveringTurn = nil
+        cancelRetry()
+        recent = nil
+        dictationStartDate = nil
+        dictationTimeoutTimer?.invalidate()
+        dictationTimeoutTimer = nil
+        dictation.cancel()
+        dictationManager.cancel()
+        voiceMonitor.onAudioSamples = nil
+        if closing {
+            dictationPhase = .draining
+            voiceMonitor.stopMicrophone { [weak self] in self?.didDrainMicrophone(commit: false) }
+        } else { dictationPhase = .idle }
+        voiceOverlay.hideImmediately()
+    }
+
+    private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], to destination: DictationTarget?, turn: Int) {
+        guard isForwardingEnabled else { return }
+        let showStatus = dictationPhase == .idle && dictationGeneration == turn
+        switch output {
+        case .failed(let message):
+            if showStatus { voiceOverlay.showFailed(message) }
+            viewModel.lastSignalSummary = message
+        case .text(let text) where text.isEmpty:
+            if showStatus { voiceOverlay.showFailed("未识别到语音内容") }
+            viewModel.lastSignalSummary = "遥控器麦克风 → 未识别到内容"
+        case .text(let text):
+            let previous = pendingInput
+            let epoch = inputGeneration
+            deliveringTurn = turn
+            pendingInput = Task { @MainActor [weak self] in
+                await previous?.value
+                guard let self, self.inputGeneration == epoch else { return }
+                var receipt: DictationTarget.Insertion?
+                let inserted = await SystemEventPoster.pasteText(text, to: destination, onConfirmed: { receipt = $0 }) { self.inputGeneration == epoch }
+                guard self.inputGeneration == epoch else { return }
+                if self.deliveringTurn == turn { self.deliveringTurn = nil }
+                self.cancelRetry()
+                self.recent = segments.isEmpty ? nil : RecentDictation(turn: turn, segments: segments, original: text, insertion: receipt)
+                let canRetry = self.recent != nil && self.vocabulary.prompt != nil
+                if inserted {
+                    if self.dictationPhase == .idle, self.dictationGeneration == turn { self.voiceOverlay.showCompleted(text, canRetry: canRetry) }
+                    self.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
+                } else {
+                    self.unconfirmedText.append(text)
+                    self.recoverDictationItem.isHidden = false
+                    if self.dictationPhase == .idle, self.dictationGeneration == turn { self.voiceOverlay.showUnconfirmed(text, canRetry: canRetry) }
+                    self.viewModel.lastSignalSummary = "听写已保留，可从菜单复制"
+                }
+                self.refreshStatusUI()
+            }
+        }
+        BridgeLogger.shared.log("遥控器听写结束")
+        refreshStatusUI()
+    }
+
+    private func cancelRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+    }
+
+    @objc private func retryLastDictation() {
+        guard retryTask == nil, dictationPhase == .idle, !dictation.isProcessing, deliveringTurn == nil, let last = recent else { return }
+        let words = vocabulary
+        guard let prompt = words.prompt else { voiceOverlay.showNotice("请先设置听写常用词"); return }
+        if last.lastPrompt == prompt, last.candidate != nil { showCandidate(); return }
+        voiceOverlay.showRetrying()
+        retryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await DictationPipeline.retry(last.segments, vocabulary: words, decode: self.dictationManager.retry)
+            guard !Task.isCancelled, self.recent?.turn == last.turn else { return }
+            self.retryTask = nil
+            switch result {
+            case .failed(let message): self.voiceOverlay.showFailed(message)
+            case .text(let text):
+                self.recent?.candidate = text
+                self.recent?.lastPrompt = prompt
+                self.showCandidate()
+            }
+        }
+    }
+
+    private func showCandidate(note: String? = nil) {
+        guard let last = recent, let candidate = last.candidate else { return }
+        guard candidate != last.original else { voiceOverlay.showNotice("重识别结果与原句一致"); return }
+        let canReplace = last.insertion?.canReplace == true
+        voiceOverlay.showReview(original: last.original, candidate: candidate, canReplace: canReplace,
+                                note: note ?? (canReplace ? nil : "原输入位置未确认，可复制新结果。"))
+    }
+
+    private func replaceWithCandidate() {
+        guard retryTask == nil, let last = recent, let text = last.candidate else { return }
+        guard let insertion = last.insertion, insertion.canReplace else { showCandidate(note: "原输入位置已变化，可复制新结果。"); return }
+        voiceOverlay.showNotice("正在替换原句…")
+        retryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var receipt: DictationTarget.Insertion?
+            let replaced = await SystemEventPoster.pasteText(text, to: insertion.target, replacing: insertion, onConfirmed: { receipt = $0 }) {
+                !Task.isCancelled && self.recent?.turn == last.turn
+            }
+            guard !Task.isCancelled, self.recent?.turn == last.turn else { return }
+            self.retryTask = nil
+            if replaced {
+                self.recent?.original = text
+                self.recent?.insertion = receipt
+                self.voiceOverlay.showNotice("已替换原句")
+            } else {
+                self.recent?.insertion = nil
+                self.showCandidate(note: "替换未确认，可复制新结果。")
+            }
+        }
+    }
+
+    @objc private func copyUnconfirmedDictation() {
+        guard !unconfirmedText.isEmpty else { return }
+        if copyDictation(unconfirmedText.joined(separator: "\n")) {
+            unconfirmedText.removeAll()
+            recoverDictationItem.isHidden = true
+            voiceOverlay.dismissUnconfirmed()
+        }
+    }
+
+    private func copyDictation(_ text: String) -> Bool {
+        let board = NSPasteboard.general
+        board.prepareForNewContents(with: .currentHostOnly)
+        return board.setString(text, forType: .string)
     }
 
     private func toggleMouseMode(showHUD: Bool) {
@@ -2609,15 +3400,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         lastTrustedState = trusted
 
-        let streamText = isStreamRunning ? "遥控器已连接" : "连接中"
+        let streamText = viewModel.connectionText
         let modeText = isForwardingEnabled ? (isMouseMode ? "飞鼠模式" : "按键模式") : "已暂停"
         let axText = trusted ? "" : " · 需授权"
         statusMenuItem.title = "\(streamText) · \(modeText)\(axText)"
         accessibilityMenuItem.isHidden = trusted
+        retryDictationItem.isHidden = recent == nil || vocabulary.prompt == nil || dictationPhase != .idle || dictation.isProcessing || deliveringTurn != nil
 
         viewModel.isAccessibilityTrusted = trusted
         viewModel.isForwardingEnabled = isForwardingEnabled
-        viewModel.isStreamRunning = isStreamRunning
         viewModel.isMouseMode = isMouseMode
         viewModel.keymap = keymap
     }
@@ -2633,8 +3424,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isForwardingEnabled.toggle()
         enabledMenuItem.state = isForwardingEnabled ? .on : .off
         if !isForwardingEnabled {
+            cancelDictation()
             mouseController.stopMoving()
-            logMonitor.resetPressedState()
+            keyMonitor.resetPressedState()
         }
         BridgeLogger.shared.log("按键转发状态变更: \(isForwardingEnabled ? "启用" : "暂停")")
         refreshStatusUI()
@@ -2650,6 +3442,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.open(url)
         }
         refreshStatusUI()
+    }
+
+    @objc private func requestInputMonitoring() {
+        _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openKeymapFile() {

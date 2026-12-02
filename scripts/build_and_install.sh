@@ -4,11 +4,29 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="ChromecastRemoteBridge"
 APP_BUNDLE="/Applications/${APP_NAME}.app"
-TMP_BUILD_DIR="/tmp/${APP_NAME}-Build"
-AUTO_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 "Apple Development" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
-SIGN_IDENTITY="${SIGN_IDENTITY:-${AUTO_IDENTITY:--}}"
+RELEASE_DIR="${ROOT_DIR}/.release-local"
+case "${1:-}" in
+  ""|--notarize|--package) ;;
+  *) echo "用法：$0 [--notarize|--package]" >&2; exit 2 ;;
+esac
+if [[ "${1:-}" != --package && -f "${RELEASE_DIR}/signing.env" ]]; then
+  source "${RELEASE_DIR}/signing.env"
+fi
+if [[ "${1:-}" == --package ]]; then
+  SIGN_IDENTITY=-
+elif [[ "${1:-}" == --notarize ]]; then
+  : "${RELEASE_SIGN_IDENTITY:?缺少本机签名证书名}" "${RELEASE_SIGN_KEYCHAIN:?缺少签名钥匙串路径}" "${RELEASE_NOTARY_PROFILE:?缺少公证配置名}"
+  SIGN_IDENTITY="$RELEASE_SIGN_IDENTITY"
+elif [[ -z "${SIGN_IDENTITY:-}" ]]; then
+  SIGN_IDENTITY="${RELEASE_SIGN_IDENTITY:-}"
+  if [[ -z "$SIGN_IDENTITY" ]]; then
+    AUTO_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 "Apple Development" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+    SIGN_IDENTITY="${AUTO_IDENTITY:--}"
+  fi
+fi
+TMP_BUILD_DIR="$(mktemp -d -t ChromecastRemoteBridge-build)"
+trap 'rm -rf "$TMP_BUILD_DIR"' EXIT
 
-rm -rf "${TMP_BUILD_DIR}"
 mkdir -p "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/MacOS"
 mkdir -p "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/Resources"
 
@@ -19,18 +37,61 @@ swiftc \
   -framework AppKit \
   -framework SwiftUI \
   -framework CoreBluetooth \
+  -framework IOKit \
   -framework ApplicationServices \
   -framework ServiceManagement \
   -framework Speech \
   -framework AVFoundation \
-  "${ROOT_DIR}/Sources/ChromecastRemoteBridge/main.swift" \
+  "${ROOT_DIR}"/Sources/ChromecastRemoteBridge/*.swift \
   -o "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
 
 cp "${ROOT_DIR}/Resources/Info.plist" "${TMP_BUILD_DIR}/${APP_NAME}.app/Contents/Info.plist"
 
-echo "正在签名 (${SIGN_IDENTITY})..."
-codesign --force --deep --sign "${SIGN_IDENTITY}" "${TMP_BUILD_DIR}/${APP_NAME}.app"
-codesign --verify --verbose=2 "${TMP_BUILD_DIR}/${APP_NAME}.app"
+app_path="${TMP_BUILD_DIR}/${APP_NAME}.app"
+bash "${ROOT_DIR}/scripts/build_qwen_runtime.sh" "$app_path"
+echo "正在签名..."
+sign_args=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != - && "$SIGN_IDENTITY" == "${RELEASE_SIGN_IDENTITY:-}" && -n "${RELEASE_SIGN_KEYCHAIN:-}" ]]; then
+  sign_args+=(--options runtime --timestamp --keychain "$RELEASE_SIGN_KEYCHAIN")
+fi
+codesign "${sign_args[@]}" "$app_path/Contents/Frameworks/libQwenASR.dylib"
+codesign "${sign_args[@]}" "$app_path"
+codesign --verify --deep --strict "$app_path"
+
+if [[ "${1:-}" == --notarize || "${1:-}" == --package ]]; then
+  version="$(plutil -extract CFBundleShortVersionString raw -o - "$app_path/Contents/Info.plist")"
+  release_work="$TMP_BUILD_DIR"
+  if [[ "$1" == --notarize ]]; then release_work="$(mktemp -d "${RELEASE_DIR}/work.XXXXXXXX")"; fi
+  image_name="${APP_NAME}-${version}-macOS-arm64.dmg"
+  image_path="${release_work}/${image_name}"
+  mkdir "${TMP_BUILD_DIR}/image"
+  mv "$app_path" "${TMP_BUILD_DIR}/image/"
+  ln -s /Applications "${TMP_BUILD_DIR}/image/Applications"
+  hdiutil create -quiet -volname "$APP_NAME" -srcfolder "${TMP_BUILD_DIR}/image" -format UDZO "$image_path"
+  if [[ "$1" == --package ]]; then
+    hdiutil verify -quiet "$image_path"
+    install -S -m 644 "$image_path" "${ROOT_DIR}/dist/${APP_NAME}-macOS-arm64.dmg"
+    exit 0
+  fi
+  codesign --force --timestamp --keychain "$RELEASE_SIGN_KEYCHAIN" --sign "$SIGN_IDENTITY" "$image_path"
+  codesign --verify --strict "$image_path"
+  xcrun notarytool submit "$image_path" --keychain-profile "$RELEASE_NOTARY_PROFILE" --output-format plist > "$release_work/submission.plist"
+  submission="$(plutil -extract id raw -o - "$release_work/submission.plist")"
+  echo "已提交 Apple 公证 $submission"
+  xcrun notarytool wait "$submission" --keychain-profile "$RELEASE_NOTARY_PROFILE" --output-format plist > "$release_work/status.plist"
+  status="$(plutil -extract status raw -o - "$release_work/status.plist")"
+  if [[ "$status" != Accepted ]]; then
+    xcrun notarytool log "$submission" --keychain-profile "$RELEASE_NOTARY_PROFILE" "$release_work/notary-log.json"
+    echo "公证状态 $status，诊断文件位于 $release_work" >&2
+    exit 1
+  fi
+  xcrun stapler staple "$image_path"
+  xcrun stapler validate "$image_path"
+  spctl --assess --type open --context context:primary-signature "$image_path"
+  mv "$image_path" "${RELEASE_DIR}/$image_name"
+  echo "公证安装包：${RELEASE_DIR}/$image_name"
+  exit 0
+fi
 
 echo "正在覆盖安装到 ${APP_BUNDLE}..."
 pkill -x "${APP_NAME}" || true
