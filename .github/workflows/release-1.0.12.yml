@@ -30,7 +30,7 @@ jobs:
           tag=v1.0.12
           asset=ChromecastRemoteBridge-1.0.12-macOS-arm64.dmg
           cp dist/ChromecastRemoteBridge-macOS-arm64.dmg "$asset"
-          echo "5c5035a8c9aec7c6287e12ce7ac90f57a860bcb80ea8cfa9f4d44dedd380dcf0  $asset" | sha256sum -c -
+          echo "cf3e001a7d3a9b18516ea72e88dc0fae4fdd3b05a49decf198d46e7e3f5e7782  $asset" | sha256sum -c -
 
           state=$(gh release view "$tag" --json isDraft,targetCommitish,assets 2>/dev/null || true)
           if [[ -n "$state" ]]; then

@@ -648,14 +648,25 @@ final class MouseModeController {
 
 enum RemoteVoiceOverlayState: Equatable {
     case hidden
+    case preparing
     case recording
     case finalizing
+    case writing
     case completed(String)
     case failed(String)
     case unconfirmed(String, dispatched: Bool)
     case retrying
     case review(original: String, candidate: String, canReplace: Bool, note: String?)
     case notice(String)
+
+    var progressLabel: String? {
+        switch self {
+        case .preparing: "准备听写"
+        case .finalizing: "正在识别"
+        case .writing: "正在输入"
+        default: nil
+        }
+    }
 }
 
 final class RemoteVoiceOverlayModel: ObservableObject {
@@ -664,6 +675,12 @@ final class RemoteVoiceOverlayModel: ObservableObject {
     @Published var stablePrefix = ""
     @Published var levels = DictationLevelMeter().levels
     @Published var canRetry = false
+    var showsPreview: Bool {
+        switch state {
+        case .recording, .finalizing, .writing: !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        default: false
+        }
+    }
     var onFinishAndPaste: (() -> Void)?
     var onCancel: (() -> Void)?
     var onCopy: ((String, Bool) -> Void)?
@@ -682,11 +699,16 @@ private enum RemoteVoiceOverlayLayout {
 }
 
 final class RemoteVoiceOverlayController {
-    private let model = RemoteVoiceOverlayModel()
+    let model = RemoteVoiceOverlayModel()
+    private let visibleFrame: () -> NSRect?
     private var panel: RemoteVoiceFloatingPanel?
     private var hideWorkItem: DispatchWorkItem?
     private var meter = DictationLevelMeter()
     private var contentSize = NSSize.zero
+
+    init(visibleFrame: @escaping () -> NSRect? = { (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame }) {
+        self.visibleFrame = visibleFrame
+    }
 
     var onFinishAndPaste: (() -> Void)? {
         didSet { model.onFinishAndPaste = onFinishAndPaste }
@@ -697,6 +719,16 @@ final class RemoteVoiceOverlayController {
     var onKeep: (() -> Void)? { didSet { model.onKeep = onKeep } }
     var onCopyCandidate: (() -> Void)? { didSet { model.onCopyCandidate = onCopyCandidate } }
     var onReplace: (() -> Void)? { didSet { model.onReplace = onReplace } }
+
+    func showPreparing() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        model.transcript = ""
+        model.stablePrefix = ""
+        model.canRetry = false
+        model.state = .preparing
+        presentPanel()
+    }
 
     func showRecording(transcript: String = "") {
         hideWorkItem?.cancel()
@@ -714,9 +746,9 @@ final class RemoteVoiceOverlayController {
     }
 
     func updateTranscript(_ text: String, stablePrefix: String) {
+        guard model.state == .recording else { return }
         model.transcript = text
         model.stablePrefix = stablePrefix
-        if case .hidden = model.state { return }
         presentPanel()
     }
 
@@ -724,6 +756,15 @@ final class RemoteVoiceOverlayController {
         hideWorkItem?.cancel()
         hideWorkItem = nil
         model.state = .finalizing
+        presentPanel()
+    }
+
+    func showWriting(_ text: String) {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        model.transcript = text
+        model.stablePrefix = text
+        model.state = .writing
         presentPanel()
     }
 
@@ -793,13 +834,12 @@ final class RemoteVoiceOverlayController {
 
     private func presentPanel() {
         let panel = self.panel ?? makePanel()
-        let live = model.state == .recording || model.state == .finalizing
-        let preview = live && !model.transcript.isEmpty
+        let preview = model.showsPreview
         let designWidth: CGFloat
         var designHeight: CGFloat = preview ? 252 : 96
         var scale = RemoteVoiceOverlayLayout.compactScale
         switch model.state {
-        case .recording, .finalizing: designWidth = preview ? 656 : 266
+        case .preparing, .recording, .finalizing, .writing: designWidth = preview ? 656 : 266
         case .unconfirmed: designWidth = model.canRetry ? 560 : 448
         case .completed: designWidth = model.canRetry ? 440 : 356
         case .failed, .retrying, .notice: designWidth = 486
@@ -838,18 +878,13 @@ final class RemoteVoiceOverlayController {
             panel.contentView = NSHostingView(rootView: content)
         }
 
-        if !panel.isVisible || resized {
-            let mouseLocation = NSEvent.mouseLocation
-            let screen = (panel.isVisible ? panel.screen : nil) ?? NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) }) ?? NSScreen.main
-            if let visibleFrame = screen?.visibleFrame {
-                let origin = NSPoint(
-                    x: visibleFrame.midX - size.width / 2,
-                    y: visibleFrame.minY + 24 - RemoteVoiceOverlayLayout.compactInset
-                )
-                panel.setFrame(NSRect(origin: origin, size: size), display: true)
-            }
-            panel.orderFrontRegardless()
+        if let visibleFrame = visibleFrame() {
+            let frame = NSRect(x: (visibleFrame.midX - size.width / 2).rounded(),
+                               y: (visibleFrame.minY + 24 - RemoteVoiceOverlayLayout.compactInset).rounded(),
+                               width: size.width, height: size.height)
+            if panel.frame != frame { panel.setFrame(frame, display: true) }
         }
+        panel.orderFrontRegardless()
     }
 
     private func makePanel() -> RemoteVoiceFloatingPanel {
@@ -859,8 +894,8 @@ final class RemoteVoiceOverlayController {
             backing: .buffered,
             defer: false
         )
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications, .transient, .ignoresCycle]
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
@@ -868,7 +903,7 @@ final class RemoteVoiceOverlayController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.animationBehavior = .utilityWindow
+        panel.animationBehavior = .none
         self.panel = panel
         return panel
     }
@@ -885,15 +920,6 @@ private struct RemoteVoiceOverlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isAnimating: Bool {
-        switch model.state {
-        case .recording, .finalizing: return true
-        default: return false
-        }
-    }
-
-    private var hasLivePreview: Bool {
-        let trimmed = model.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
         switch model.state {
         case .recording, .finalizing: return true
         default: return false
@@ -938,7 +964,7 @@ private struct RemoteVoiceOverlayView: View {
                                     keep: { model.onKeep?() }, copy: { model.onCopyCandidate?() }, replace: { model.onReplace?() })
             default:
                 VStack(spacing: 8) {
-                    if hasLivePreview {
+                    if model.showsPreview {
                         transcriptPreview
                     }
                     unifiedCapsule
@@ -985,6 +1011,7 @@ private struct RemoteVoiceOverlayView: View {
                         .truncationMode(.tail)
                 } else if model.state == .recording && isCapsuleHovered {
                     HStack(spacing: 20) {
+                        Text("正在听")
                         Button("取消") { model.onCancel?() }
                         Button("完成") { model.onFinishAndPaste?() }
                             .foregroundStyle(Color.accentColor)
@@ -992,9 +1019,11 @@ private struct RemoteVoiceOverlayView: View {
                     .font(.system(size: 24, weight: .semibold))
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
-                } else if model.state == .finalizing {
-                    Label("正在转写", systemImage: "hourglass")
-                        .font(.system(size: 24, weight: .medium))
+                } else if let label = model.state.progressLabel {
+                    HStack(spacing: 14) {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text(label).font(.system(size: 24, weight: .medium))
+                    }
                 } else {
                     recordingIndicators
                 }
@@ -1009,8 +1038,6 @@ private struct RemoteVoiceOverlayView: View {
 
     private var recordingIndicators: some View {
         HStack(spacing: 8) {
-            RemoteVoiceWaveformDecoration(levels: model.levels.reversed())
-                .frame(width: 70, height: 44)
             TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isAnimating || reduceMotion)) { context in
                 let phase = isAnimating && !reduceMotion
                     ? context.date.timeIntervalSinceReferenceDate * .pi * 2 / 1.4 : 0
@@ -1031,8 +1058,9 @@ private struct RemoteVoiceOverlayView: View {
                 .scaleEffect(1 + sin(phase) * 0.035)
             }
             .frame(width: 54, height: 54)
+            Text("正在听").font(.system(size: 24, weight: .semibold)).fixedSize()
             RemoteVoiceWaveformDecoration(levels: model.levels)
-                .frame(width: 70, height: 44)
+                .frame(width: 60, height: 44)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("正在聆听，遥控器返回键取消")
@@ -2886,7 +2914,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleHIDUsage(_ usage: UInt16, isRepeat: Bool) {
         if usage == 0x0224 {
             if consumingDictationBack { return }
-            if !isRepeat, dictationPhase == .recording {
+            if !isRepeat, dictationPhase == .recording || dictationPhase == .authorizing {
                 consumingDictationBack = true
                 cancelCurrentRecording()
                 return
@@ -3058,8 +3086,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard keymap["voice"]?.type.lowercased() == "remote_dictation", let start = dictationStartDate else { return }
         // 按住超过 0.45 秒后松开：自动结束录音并上屏；短按则保持持续聆听直到再次按语音键
         if Date().timeIntervalSince(start) >= 0.45 {
-            if dictationPhase == .authorizing { dictationStartDate = nil }
-            else { stopRemoteDictation() }
+            stopRemoteDictation()
         } else if dictationPhase == .recording {
             // HTT 松键会关闭物理音频流；短按听写需要显式开启后续采集。
             if !voiceMonitor.startMicrophone() { stopRemoteDictation() }
@@ -3070,7 +3097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch dictationPhase {
         case .idle: startRemoteDictation()
         case .recording: stopRemoteDictation()
-        case .authorizing: dictationStartDate = nil
+        case .authorizing: cancelCurrentRecording()
         case .draining: queuedDictationPress = queuedDictationPress == nil ? Date() : nil
         }
     }
@@ -3086,13 +3113,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictationStartDate = press
         dictationGeneration += 1
         let epoch = dictationGeneration
+        voiceOverlay.showPreparing()
         dictationManager.prepare { [weak self] ready, message in
             guard let self, self.dictationGeneration == epoch, self.dictationPhase == .authorizing else { return }
-            guard ready, self.dictationStartDate != nil else {
-                let cancelled = self.dictationStartDate == nil
+            guard ready else {
                 self.dictationPhase = .idle
                 self.dictationStartDate = nil
-                if !cancelled { self.voiceOverlay.showFailed(message ?? "遥控器麦克风未连接") }
+                self.voiceOverlay.showFailed(message ?? "遥控器麦克风未连接")
                 return
             }
             let vocabulary = self.vocabulary
@@ -3115,9 +3142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.dictationPhase = .recording
+            self.voiceOverlay.showRecording()
             self.dictationManager.warmUp()
             self.lastAudioAt = Date()
-            self.voiceOverlay.showRecording()
             self.viewModel.lastSignalSummary = "遥控器麦克风 → 正在聆听..."
             self.lastKeyMenuItem.title = "最近按键：🎙 遥控器听写中"
             BridgeLogger.shared.log("开始遥控器麦克风听写")
@@ -3131,6 +3158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func stopRemoteDictation() {
+        if dictationPhase == .authorizing { cancelCurrentRecording(); return }
         guard dictationPhase == .recording else { return }
         dictationPhase = .draining
         dictationStartDate = nil
@@ -3152,17 +3180,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func cancelCurrentRecording() {
-        guard dictationPhase == .recording else { return }
+        let recording = dictationPhase == .recording
+        guard recording || dictationPhase == .authorizing else { return }
         dictationGeneration += 1
-        dictationPhase = .draining
+        dictationPhase = recording ? .draining : .idle
         dictationStartDate = nil
-        dictationTimeoutTimer?.invalidate()
-        dictationTimeoutTimer = nil
-        dictation.cancelCurrent()
-        voiceMonitor.onAudioSamples = nil
         voiceOverlay.hideImmediately()
         viewModel.lastSignalSummary = "已取消这次听写"
-        voiceMonitor.stopMicrophone { [weak self] in self?.didDrainMicrophone(commit: false) }
+        if recording {
+            dictationTimeoutTimer?.invalidate()
+            dictationTimeoutTimer = nil
+            dictation.cancelCurrent()
+            voiceMonitor.onAudioSamples = nil
+            voiceMonitor.stopMicrophone { [weak self] in self?.didDrainMicrophone(commit: false) }
+        }
         refreshStatusUI()
     }
 
@@ -3200,6 +3231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if showStatus { voiceOverlay.showFailed("未识别到语音内容") }
             viewModel.lastSignalSummary = "遥控器麦克风 → 未识别到内容"
         case .text(let text):
+            if showStatus { voiceOverlay.showWriting(text) }
             let previous = pendingInput
             let epoch = inputGeneration
             deliveringTurn = turn
