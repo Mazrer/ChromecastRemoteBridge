@@ -103,6 +103,11 @@ struct DictationTarget {
             return hasOriginal(in: field)
         }
 
+        func ends(in field: AXUIElement?, at position: Position?) -> Bool {
+            guard let field, position == after, let focused = target.focusedField(), CFEqual(focused, field) else { return false }
+            return hasOriginal(in: field)
+        }
+
         func selectOriginal(in field: AXUIElement) -> Bool {
             guard let focused = target.focusedField(), CFEqual(field, focused), canReplace else { return false }
             var span = range
@@ -115,12 +120,13 @@ struct DictationTarget {
         }
     }
 
-    func insertion(of text: String, from before: Position, in field: AXUIElement) -> Insertion? {
+    func insertion(of text: String, afterPrefixOfLength prefixLength: Int = 0, from before: Position, in field: AXUIElement) -> Insertion? {
         guard let after = Self.position(in: field), after.length == 0 else { return nil }
-        let length = text.utf16.count
+        let length = prefixLength + text.utf16.count
         let start = (before.emptyParagraph || before.count == before.length) && after.count == length ? 0 : before.location
         guard after.location == start + length else { return nil }
-        let insertion = Insertion(target: self, original: text, location: start, after: after)
+        // 段间逗号属于两段的边界，重识别替换只选中本次说出的文字。
+        let insertion = Insertion(target: self, original: text, location: start + prefixLength, after: after)
         return insertion.canReplace ? insertion : nil
     }
 

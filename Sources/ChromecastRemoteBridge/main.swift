@@ -361,23 +361,29 @@ enum SystemEventPoster {
     }
 
     @MainActor static func pasteText(_ text: String, replacing insertion: DictationTarget.Insertion? = nil,
+                                     continuing previous: DictationTarget.Insertion? = nil,
                                      pasteboard: NSPasteboard = .general, onConfirmed: ((DictationTarget.Insertion) -> Void)? = nil,
                                      frontmostPID: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
                                      while isCurrent: () -> Bool) async -> DictationDelivery {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, isCurrent(), !Task.isCancelled,
               isAccessibilityTrusted(), !IsSecureEventInputEnabled() else { return .unconfirmed }
 
-        // 旧版借助下面的快捷键输入，恢复剪贴板时可能覆盖其他应用刚复制的内容。
-        let transfer = DictationPasteboard.prepare(text, on: pasteboard)
-        defer { transfer?.restore() }
-        guard isCurrent(), !Task.isCancelled,
-              let target = insertion?.target ?? DictationTarget.capture(frontmostPID: frontmostPID) else { return .unconfirmed }
+        guard let target = insertion?.target ?? DictationTarget.capture(frontmostPID: frontmostPID) else { return .unconfirmed }
         let field = target.focusedField()
         if let insertion {
             guard let field, insertion.selectOriginal(in: field) else { return .unconfirmed }
         }
         let before = field.flatMap { DictationTarget.position(in: $0, checkPlaceholder: insertion == nil) }
         if let insertion, before?.location != insertion.location || before?.length != insertion.original.utf16.count { return .unconfirmed }
+
+        let addComma = insertion == nil && previous.map {
+            $0.ends(in: field, at: before) && DictationPunctuation.needsComma(after: $0.original, before: text)
+        } == true
+        let input = addComma ? "，" + text : text
+        // 旧版借助下面的快捷键输入，恢复剪贴板时可能覆盖其他应用刚复制的内容。
+        let transfer = DictationPasteboard.prepare(input, on: pasteboard)
+        defer { transfer?.restore() }
+        guard isCurrent(), !Task.isCancelled, !addComma || previous?.canReplace == true else { return .unconfirmed }
 
         // 通过真实编辑事件提交整段文字。直接设置 AXValue 可能只更新画面，遗漏网页的 input 事件。
         if let transfer {
@@ -392,7 +398,7 @@ enum SystemEventPoster {
             }
         } else {
             // 保密或尚未兑现的剪贴板内容必须原样保留。
-            for (index, character) in text.enumerated() {
+            for (index, character) in input.enumerated() {
                 if index.isMultiple(of: 12) {
                     if index > 0 { try? await Task.sleep(for: .milliseconds(12)) }
                     guard isCurrent(), !Task.isCancelled, target.acceptsKeyboardInput else { return .unconfirmed }
@@ -409,9 +415,9 @@ enum SystemEventPoster {
         while clock.now < deadline {
             guard isCurrent(), !Task.isCancelled else { return .unconfirmed }
             if let field, let before, target.focusedField() != nil {
-                let matches = DictationTarget.containsInsertedText(text, in: field, from: before, changedDuringInput: false)
+                let matches = DictationTarget.containsInsertedText(input, in: field, from: before, changedDuringInput: false)
                 if confirmation.observe(matches, at: clock.now) {
-                    if let onConfirmed, let receipt = target.insertion(of: text, from: before, in: field) { onConfirmed(receipt) }
+                    if let onConfirmed, let receipt = target.insertion(of: text, afterPrefixOfLength: addComma ? 1 : 0, from: before, in: field) { onConfirmed(receipt) }
                     return .confirmed
                 }
             } else {
@@ -2688,6 +2694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum DictationPhase { case idle, authorizing, recording, draining }
     private var dictationPhase = DictationPhase.idle
     private var dictationStartDate: Date?
+    private var lastDictationStop: Date?
     private var queuedDictationPress: Date?
     private var consumingDictationBack = false
     private var lastAudioAt = Date()
@@ -2708,6 +2715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var vocabulary: DictationVocabulary {
         DictationVocabulary(UserDefaults.standard.string(forKey: DictationVocabulary.key) ?? DictationVocabulary.initial)
     }
+    private var canRetryLastDictation: Bool { recent?.segments.isEmpty == false && vocabulary.prompt != nil }
     private var unconfirmedText: [String] = []
     private var dictationTimeoutTimer: Timer?
     private var accessibilityPollTimer: Timer?
@@ -3111,6 +3119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelRetry()
         dictationPhase = .authorizing
         dictationStartDate = press
+        let pause = lastDictationStop.map { press.timeIntervalSince($0) }
         dictationGeneration += 1
         let epoch = dictationGeneration
         voiceOverlay.showPreparing()
@@ -3125,7 +3134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let vocabulary = self.vocabulary
             let terms = vocabulary.firstPassTerms(enabled: UserDefaults.standard.bool(forKey: DictationVocabulary.firstPassKey))
             self.dictation.begin(keepingAudio: self.dictationManager.enhanced && vocabulary.prompt != nil, terms: terms) { [weak self] output, segments in
-                self?.completeRemoteDictation(output, segments: segments, turn: epoch)
+                self?.completeRemoteDictation(output, segments: segments, turn: epoch, pause: pause)
             }
             self.voiceMonitor.onAudioSamples = { [weak self] samples in
                 guard let self, !samples.isEmpty else { return }
@@ -3161,6 +3170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if dictationPhase == .authorizing { cancelCurrentRecording(); return }
         guard dictationPhase == .recording else { return }
         dictationPhase = .draining
+        lastDictationStop = Date()
         dictationStartDate = nil
         dictationTimeoutTimer?.invalidate()
         dictationTimeoutTimer = nil
@@ -3207,6 +3217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         deliveringTurn = nil
         cancelRetry()
         recent = nil
+        lastDictationStop = nil
         dictationStartDate = nil
         dictationTimeoutTimer?.invalidate()
         dictationTimeoutTimer = nil
@@ -3220,7 +3231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         voiceOverlay.hideImmediately()
     }
 
-    private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], turn: Int) {
+    private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], turn: Int, pause: TimeInterval?) {
         guard isForwardingEnabled else { return }
         let showStatus = dictationPhase == .idle && dictationGeneration == turn
         switch output {
@@ -3238,13 +3249,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingInput = Task { @MainActor [weak self] in
                 await previous?.value
                 guard let self, self.inputGeneration == epoch else { return }
+                let continuing = self.recent.flatMap { last in
+                    DictationPunctuation.follows(turn: turn, previous: last.turn, pause: pause) ? last.insertion : nil
+                }
                 var receipt: DictationTarget.Insertion?
-                let delivery = await SystemEventPoster.pasteText(text, onConfirmed: { receipt = $0 }) { self.inputGeneration == epoch }
+                let delivery = await SystemEventPoster.pasteText(text, continuing: continuing, onConfirmed: { receipt = $0 }) { self.inputGeneration == epoch }
                 guard self.inputGeneration == epoch else { return }
                 if self.deliveringTurn == turn { self.deliveringTurn = nil }
                 self.cancelRetry()
-                self.recent = segments.isEmpty ? nil : RecentDictation(turn: turn, segments: segments, original: text, insertion: receipt)
-                let canRetry = self.recent != nil && self.vocabulary.prompt != nil
+                self.recent = segments.isEmpty && receipt == nil ? nil : RecentDictation(turn: turn, segments: segments, original: text, insertion: receipt)
+                let canRetry = self.canRetryLastDictation
                 if delivery == .confirmed {
                     if self.dictationPhase == .idle, self.dictationGeneration == turn { self.voiceOverlay.showCompleted(text, canRetry: canRetry) }
                     self.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
@@ -3271,7 +3285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func retryLastDictation() {
-        guard retryTask == nil, dictationPhase == .idle, !dictation.isProcessing, deliveringTurn == nil, let last = recent else { return }
+        guard retryTask == nil, dictationPhase == .idle, !dictation.isProcessing, deliveringTurn == nil, let last = recent, !last.segments.isEmpty else { return }
         let words = vocabulary
         guard let prompt = words.prompt else { voiceOverlay.showNotice("请先设置听写常用词"); return }
         if last.lastPrompt == prompt, last.candidate != nil { showCandidate(); return }
@@ -3445,7 +3459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let axText = trusted ? "" : " · 需授权"
         statusMenuItem.title = "\(streamText) · \(modeText)\(axText)"
         accessibilityMenuItem.isHidden = trusted
-        retryDictationItem.isHidden = recent == nil || vocabulary.prompt == nil || dictationPhase != .idle || dictation.isProcessing || deliveringTurn != nil
+        retryDictationItem.isHidden = !canRetryLastDictation || dictationPhase != .idle || dictation.isProcessing || deliveringTurn != nil
 
         viewModel.isAccessibilityTrusted = trusted
         viewModel.isForwardingEnabled = isForwardingEnabled

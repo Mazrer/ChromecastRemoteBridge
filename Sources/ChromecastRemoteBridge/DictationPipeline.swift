@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 enum SpeechOutput: Equatable {
     case text(String)
@@ -8,6 +9,66 @@ enum SpeechOutput: Equatable {
 struct DictationSegment {
     let samples: [Float]
     let original: String
+}
+
+enum DictationPunctuation {
+    private static let openEndings: Set<Substring> = [
+        "地", "得", "这", "那", "个", "位", "本", "份", "款", "种", "想", "要", "能", "去", "让",
+        "觉得", "认为", "希望", "打算", "准备", "可以", "决定", "需要", "知道", "记得", "听说", "喜欢"
+    ]
+    private static let connectives: Set<Substring> = [
+        "然后", "但是", "所以", "不过", "而且", "另外", "接着", "接下来", "否则", "因此"
+    ]
+
+    static func follows(turn: Int, previous: Int, pause: TimeInterval?) -> Bool {
+        guard let pause else { return false }
+        return turn == previous + 1 && (0...20).contains(pause)
+    }
+
+    static func needsComma(after previous: String, before next: String) -> Bool {
+        guard let last = previous.last, let first = next.first,
+              last.isLetter, first.isLetter, !last.isNumber, !first.isNumber || next.hasPrefix("一会"),
+              [last, first].contains(where: { $0.unicodeScalars.first?.properties.isIdeographic == true }) else { return false }
+
+        let clauseBreak: (Character) -> Bool = { $0.isPunctuation || $0.isNewline }
+        guard let left = previous.suffix(48).split(whereSeparator: clauseBreak).last,
+              let right = next.prefix(48).split(whereSeparator: clauseBreak).first, right.count >= 2 else { return false }
+        let context = String(left) + right
+        let seam = context.index(context.startIndex, offsetBy: left.count)
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = context
+        tagger.setLanguage(.simplifiedChinese, range: context.startIndex..<context.endIndex)
+        let (lastTag, lastWord) = tagger.tag(at: context.index(before: seam), unit: .word, scheme: .lexicalClass)
+        let (firstTag, firstWord) = tagger.tag(at: seam, unit: .word, scheme: .lexicalClass)
+        let tail = context[lastWord], head = context[firstWord]
+        let acknowledgement = ["好", "好的", "行", "对", "嗯", "是的", "没错"].contains(left)
+        // 松键有时恰好落在一个词、动词的补语或数量短语中间。
+        guard firstWord.lowerBound == seam, lastWord.upperBound == seam,
+              !["的", "地", "得", "着", "了", "吗", "呢", "吧"].contains(head) else { return false }
+        if !acknowledgement,
+           openEndings.contains(tail) || [.adverb, .conjunction, .preposition].contains(lastTag)
+            || tail.first?.isNumber == true || (tail == "的" && !left.contains("是")) { return false }
+        if connectives.contains(head) {
+            return left.count >= 2 || acknowledgement
+        }
+        let likelyObject = lastTag == .verb && (firstTag == .noun || head.hasPrefix("这") || head.hasPrefix("那"))
+        guard firstTag != .conjunction, !likelyObject, !(lastTag == .pronoun && firstTag == .verb) else { return false }
+        func hasPredicate(_ range: Range<String.Index>) -> Bool {
+            var found = false
+            tagger.enumerateTags(in: range, unit: .word, scheme: .lexicalClass) { tag, word in
+                if context[word] == "的", word.upperBound < range.upperBound {
+                    // “你推荐的耳机”整体仍是宾语，前面的动词属于定语。
+                    found = false
+                } else if tag == .verb || tag == .adjective || (context[word] == "在" && word.upperBound < range.upperBound) {
+                    found = true
+                }
+                return true
+            }
+            return found
+        }
+        return (acknowledgement || left.hasSuffix("的话") || hasPredicate(context.startIndex..<seam))
+            && (hasPredicate(seam..<context.endIndex) || right.hasSuffix("呢") || right.hasSuffix("吗"))
+    }
 }
 
 struct DictationVocabulary {

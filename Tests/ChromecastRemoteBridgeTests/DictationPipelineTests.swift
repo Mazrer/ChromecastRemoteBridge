@@ -170,6 +170,48 @@ final class DictationPipelineTests: XCTestCase {
         }
     }
 
+    func testAdjacentSpokenClausesTakeOneComma() {
+        let pairs = [
+            ("我现在这样的话", "我其实是分几段在回复"), ("我先去开会", "等会儿给你回电话"),
+            ("你先走", "我马上到"), ("我到楼下了", "你下来吧"), ("我刚下班", "路上有点堵"),
+            ("资料我看过了", "然后我们一起讨论"), ("好的", "我明天再来"),
+            ("我已经出发了", "你呢？"), ("明天下午三点见", "记得带伞！"),
+            ("我先打开 App", "然后再试一次"), ("第一件事说完了", "第二件事明天再聊"),
+            ("我在楼下", "你下来吧"), ("其实是这样的", "我们可以分两次说"),
+            ("我已经到家了", "你推荐的那家店真不错"), ("我先把饭做上", "一会儿你回来就能吃")
+        ]
+        for (left, right) in pairs {
+            XCTAssertTrue(DictationPunctuation.needsComma(after: left, before: right), "\(left) | \(right)")
+        }
+    }
+
+    func testContinuationKeepsPunctuationWordsAndQuantitiesIntact() {
+        let pairs = [
+            ("你到了吗？", "我在楼下"), ("真好！", "我马上到"), ("我在楼下，", "你下来吧"),
+            ("我在楼下", "，你下来吧"), ("明天见\n", "我先走了"), ("先到这里", "\n下一段再讲"),
+            ("明天去北", "京开会"), ("改进语音识", "别效果"), ("我觉得", "你说得对"),
+            ("我想", "明天去公园"), ("我们明天一起去", "看下午的电影"), ("帮我打开", "这个文档"),
+            ("我买了个", "可以充电的台灯"), ("今天下午", "三点开会"), ("定在十二", "月三日"),
+            ("这件事说得挺好", "的"), ("我刚买了", "苹果"), ("更新到 1.", "2.3"), ("https://", "example.com"),
+            ("send me", "the file"), ("", "明天出发"), ("我出发了", ""),
+            ("我已经买了", "你推荐的那款耳机"), ("我想借一台", "可以投屏的电脑"),
+            ("我感觉稍微有一点", "不太方便"), ("我记得", "你说过这件事"),
+            ("我在认真研究", "这个功能怎么实现"), ("请打开", "蓝牙设置"), ("你能不能帮我", "拿个快递")
+        ]
+        for (left, right) in pairs {
+            XCTAssertFalse(DictationPunctuation.needsComma(after: left, before: right), "\(left) | \(right)")
+        }
+    }
+
+    func testContinuationUsesThePauseBetweenRecordingsAndOnlyTheAdjacentTurn() {
+        XCTAssertTrue(DictationPunctuation.follows(turn: 9, previous: 8, pause: 0))
+        XCTAssertTrue(DictationPunctuation.follows(turn: 9, previous: 8, pause: 20))
+        XCTAssertFalse(DictationPunctuation.follows(turn: 9, previous: 8, pause: 21))
+        XCTAssertFalse(DictationPunctuation.follows(turn: 9, previous: 7, pause: 1))
+        XCTAssertFalse(DictationPunctuation.follows(turn: 9, previous: 8, pause: nil))
+        XCTAssertFalse(DictationPunctuation.follows(turn: 9, previous: 8, pause: -1))
+    }
+
     func testPreviewRestoresAFullStopWhenSpeechContinues() {
         var outputs = ["我到了。", "我到了。你在哪？"].makeIterator()
         let pipeline = DictationPipeline { _, _, _, done in done(outputs.next().map(SpeechOutput.text) ?? .failed("unexpected decode")) }
