@@ -149,7 +149,59 @@ final class DictationPipelineTests: XCTestCase {
         pipeline.append([0.0001])
         pipeline.finish()
         callbacks.removeFirst()(.text("明天下午出发。"))
-        XCTAssertEqual(result, .text("明天下午出发。"))
+        XCTAssertEqual(result, .text("明天下午出发"))
+    }
+
+    func testDictationOmitsOnlyAnOrdinaryTrailingChineseFullStop() {
+        let cases = [
+            ("我马上到。", "我马上到"), ("我先走了。你慢慢来。", "我先走了。你慢慢来"),
+            ("你到了吗？", "你到了吗？"), ("太好了！", "太好了！"), ("好……", "好……"),
+            ("好。。。", "好。。。"), ("。", "。"), ("他说「好。」", "他说「好。」"),
+            ("请看 notes.md，版本 1.2.3。", "请看 notes.md，版本 1.2.3"),
+            ("Meet at 3 p.m.", "Meet at 3 p.m."), ("  好 。\n", "好")
+        ]
+        for (raw, expected) in cases {
+            let pipeline = DictationPipeline { _, _, _, done in done(.text(raw)) }
+            var result: SpeechOutput?
+            pipeline.begin { result = $0 }
+            pipeline.append([0.1])
+            pipeline.finish()
+            XCTAssertEqual(result, .text(expected), raw)
+        }
+    }
+
+    func testPreviewRestoresAFullStopWhenSpeechContinues() {
+        var outputs = ["我到了。", "我到了。你在哪？"].makeIterator()
+        let pipeline = DictationPipeline { _, _, _, done in done(outputs.next().map(SpeechOutput.text) ?? .failed("unexpected decode")) }
+        var previews: [String] = [], final: SpeechOutput?
+        pipeline.onPreview = { previews.append($0) }
+        pipeline.begin { final = $0 }
+        pipeline.append(Array(repeating: 0.1, count: 9_600))
+        pipeline.append(Array(repeating: 0.1, count: 17_600))
+        pipeline.finish()
+        XCTAssertEqual(previews, ["我到了", "我到了。你在哪？"])
+        XCTAssertEqual(pipeline.stablePrefix, "我到了")
+        XCTAssertEqual(final, .text("我到了。你在哪？"))
+    }
+
+    @MainActor func testSegmentBoundariesKeepTheirPunctuationThroughRetry() async {
+        var outputs = ["我出发了。", "马上到。"].makeIterator()
+        let pipeline = DictationPipeline { _, _, _, done in done(outputs.next().map(SpeechOutput.text) ?? .failed("unexpected decode")) }
+        var segments: [DictationSegment] = [], previews: [String] = []
+        pipeline.onPreview = { previews.append($0) }
+        pipeline.begin(keepingAudio: true) { output, parts in
+            XCTAssertEqual(output, .text("我出发了。马上到"))
+            segments = parts
+        }
+        pipeline.append(Array(repeating: 0.1, count: 24 * 16_000))
+        pipeline.finish()
+        XCTAssertEqual(previews, ["我出发了"])
+        XCTAssertEqual(segments.map(\.original), ["我出发了。", "马上到。"])
+        var retried = ["。", "马上就到。"].makeIterator()
+        let result = await DictationPipeline.retry(segments, vocabulary: DictationVocabulary("Mac")) { _, _ in
+            retried.next().map(SpeechOutput.text) ?? .failed("unexpected retry")
+        }
+        XCTAssertEqual(result, .text("我出发了。马上就到"))
     }
 
     func testReleaseInterruptsOnlyAnOutdatedPreviewAndKeepsTheEntireFinal() {

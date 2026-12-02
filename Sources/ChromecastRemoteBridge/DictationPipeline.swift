@@ -203,6 +203,14 @@ final class DictationPipeline {
         return prefix + (space ? " " : "") + next
     }
 
+    // 后续语音可能让末尾的句号变成句间断句，因此只处理展示和写入的整句。
+    private static func omittingFinalFullStop(_ text: String) -> String {
+        guard text.last == "。" else { return text }
+        let body = text.dropLast()
+        guard let end = body.lastIndex(where: { !$0.isWhitespace }), body[end] != "。" else { return text }
+        return String(body[...end])
+    }
+
     @MainActor static func retry(_ segments: [DictationSegment], vocabulary: DictationVocabulary,
                                  decode: ([Float], String) async -> SpeechOutput) async -> SpeechOutput {
         guard let prompt = vocabulary.prompt, !segments.isEmpty else { return .failed("请先设置听写常用词") }
@@ -214,7 +222,7 @@ final class DictationPipeline {
             case .text(let text): result = join(result, vocabulary.candidate(text, original: segment.original))
             }
         }
-        return .text(result)
+        return .text(omittingFinalFullStop(result))
     }
 
     private func pump() {
@@ -240,10 +248,10 @@ final class DictationPipeline {
                     }
                     if part.last {
                         if let error = part.turn.error { part.turn.onResult(.failed(error), []) }
-                        else { part.turn.onResult(.text(part.turn.confirmed), part.turn.recorded ?? []) }
+                        else { part.turn.onResult(.text(Self.omittingFinalFullStop(part.turn.confirmed)), part.turn.recorded ?? []) }
                     } else if self.active === part.turn {
-                        self.stablePrefix = part.turn.confirmed
-                        self.onPreview?(part.turn.confirmed)
+                        self.stablePrefix = Self.omittingFinalFullStop(part.turn.confirmed)
+                        self.onPreview?(self.stablePrefix)
                     }
                 }
                 self.pump()
@@ -266,11 +274,11 @@ final class DictationPipeline {
                 self.busy = false
                 self.runningPreview = nil
                 if let turn, !progress.isCancelled, self.generation == epoch, !turn.cancelled, turn.part == part, case .text(let text) = output {
-                    let previous = Self.join(turn.confirmed, turn.previewText ?? "")
+                    let previous = Self.omittingFinalFullStop(Self.join(turn.confirmed, turn.previewText ?? ""))
                     turn.previewCount = count
                     turn.previewText = text
                     if self.active === turn, !turn.closing {
-                        let current = Self.join(turn.confirmed, text)
+                        let current = Self.omittingFinalFullStop(Self.join(turn.confirmed, text))
                         self.stablePrefix = String(zip(previous, current).prefix(while: { $0 == $1 }).map(\.0))
                         self.onPreview?(current)
                     }
