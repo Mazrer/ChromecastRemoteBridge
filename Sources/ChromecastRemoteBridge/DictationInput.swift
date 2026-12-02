@@ -1,68 +1,64 @@
 import AppKit
 import ApplicationServices
+import Carbon
 
 struct DictationTarget {
     let pid: pid_t
-    private let field: AXUIElement
+    private let window: AXUIElement?
+    private let responder: AXUIElement?
+    private let frontmostPID: () -> pid_t?
 
-    static func capture() -> Self? {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+    static func capture(frontmostPID: @escaping () -> pid_t?) -> Self? {
+        guard !IsSecureEventInputEnabled(), let pid = frontmostPID(),
+              pid != ProcessInfo.processInfo.processIdentifier else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.3)
-        var field = editableField(in: app, pid: pid)
-        if field == nil {
-            // Chromium 可能在辅助功能客户端首次请求时才创建编辑器节点。
-            _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            field = editableField(in: app, pid: pid)
-        }
-        if field == nil, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.openai.codex" {
-            field = focusEmptyComposer(in: app, pid: pid)
-        }
-        guard let field else { return nil }
-        AXUIElementSetMessagingTimeout(field, 0.3)
-        return Self(pid: pid, field: field)
+        // Chromium 可能在辅助功能客户端首次请求时才创建编辑器节点。
+        let focus = elementAttribute(app, kAXFocusedUIElementAttribute)
+        guard allowsPaste(in: focus) else { return nil }
+        return Self(pid: pid, window: elementAttribute(app, kAXFocusedWindowAttribute), responder: focus, frontmostPID: frontmostPID)
     }
 
-    private static func focusEmptyComposer(in app: AXUIElement, pid: pid_t) -> AXUIElement? {
-        guard let ref = attribute(app, kAXFocusedUIElementAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
-        let page = ref as! AXUIElement
-        guard attribute(page, kAXRoleAttribute) as? String == "AXWebArea" else { return nil }
-        // Codex 有时把焦点留在页面本身。只接管当前页面唯一可见且明确为空的编辑器。
-        let query = ["AXSearchKey": "AXTextFieldSearchKey", "AXResultsLimit": 2, "AXVisibleOnly": true] as CFDictionary
-        var answer: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(page, "AXUIElementsForSearchPredicate" as CFString, query, &answer) == .success,
-              let fields = answer as? [AXUIElement], fields.count == 1, let field = fields.first,
-              attribute(field, kAXRoleAttribute) as? String == kAXTextAreaRole,
-              attribute(field, kAXEnabledAttribute) as? Bool != false,
-              let position = position(in: field), isEmptyWebEditor(field, at: position),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let focus = attribute(app, kAXFocusedUIElementAttribute), CFEqual(focus, page),
-              AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else { return nil }
-        return field
+    private func currentApp(checkWindow: Bool = true) -> AXUIElement? {
+        guard !IsSecureEventInputEnabled(), frontmostPID() == pid else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        if checkWindow, let window {
+            guard let current = Self.elementAttribute(app, kAXFocusedWindowAttribute), CFEqual(window, current) else { return nil }
+        }
+        return app
+    }
+
+    var acceptsKeyboardInput: Bool {
+        guard let app = currentApp(checkWindow: false) else { return false }
+        return Self.allowsPaste(in: Self.elementAttribute(app, kAXFocusedUIElementAttribute))
     }
 
     func focusedField() -> AXUIElement? {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let current = Self.editableField(in: AXUIElementCreateApplication(pid), pid: pid),
-              CFEqual(field, current) else { return nil }
-        return field
+        guard let responder, let app = currentApp(), let current = Self.elementAttribute(app, kAXFocusedUIElementAttribute),
+              CFEqual(responder, current), Self.allowsPaste(in: current) else { return nil }
+        let role = Self.attribute(current, kAXRoleAttribute) as? String
+        if Self.attribute(current, kAXIsEditableAttribute) as? Bool == true ||
+            [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) { return current }
+        // 旧版曾尝试替用户选中输入框：
+        // Codex 有时把焦点留在页面本身。只接管当前页面唯一可见且明确为空的编辑器。
+        // 现在只核对当前响应者及其可编辑祖先，由系统决定粘贴位置。
+        guard let parent = Self.elementAttribute(current, kAXEditableAncestorAttribute),
+              Self.allowsPaste(in: parent) else { return nil }
+        return parent
     }
 
-    private static func editableField(in app: AXUIElement, pid: pid_t) -> AXUIElement? {
-        for source in [app, AXUIElementCreateSystemWide()] {
-            guard let ref = attribute(source, kAXFocusedUIElementAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() else { continue }
-            let element = ref as! AXUIElement
-            if !CFEqual(source, app) {
-                var owner: pid_t = 0
-                guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { continue }
-            }
-            guard attribute(element, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
-                  attribute(element, kAXEnabledAttribute) as? Bool != false else { return nil }
-            let role = attribute(element, kAXRoleAttribute) as? String
-            let editable = attribute(element, kAXIsEditableAttribute) as? Bool
-            if editable != false, editable == true || [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) { return element }
-        }
-        return nil
+    private static func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+        guard let value = attribute(element, name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    private static func allowsPaste(in focus: AXUIElement?) -> Bool {
+        guard let focus else { return true }
+        guard attribute(focus, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+              attribute(focus, kAXEnabledAttribute) as? Bool != false else { return false }
+        let role = attribute(focus, kAXRoleAttribute) as? String
+        return ![kAXButtonRole, kAXCheckBoxRole, kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXRadioButtonRole].contains(role)
     }
 
     private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -128,19 +124,19 @@ struct DictationTarget {
         return insertion.canReplace ? insertion : nil
     }
 
-    static func isEmptyWebEditor(_ field: AXUIElement, at position: Position) -> Bool {
-        guard position.length == 0,
-              let classes = attribute(field, kAXDOMClassListAttribute) as? [String],
-              classes.contains("ProseMirror"),
-              let children = attribute(field, kAXChildrenAttribute) as? [AXUIElement], children.count == 1,
-              let paragraph = attribute(children[0], kAXDOMClassListAttribute) as? [String] else { return false }
+    private static func showsPlaceholder(_ field: AXUIElement, at position: Position) -> Bool {
         // 网页占位提示也会被计入字符数。只有编辑器明确标记为空时才能整段写入。
-        return paragraph.contains("is-editor-empty") ||
-            (paragraph.contains("placeholder") && paragraph.contains("before:composer-placeholder"))
+        guard position.length == 0, let placeholder = attribute(field, kAXPlaceholderValueAttribute) as? String,
+              !placeholder.isEmpty, position.count == placeholder.utf16.count else { return false }
+        return attribute(field, kAXValueAttribute) as? String == placeholder
     }
 
     static func position(in field: AXUIElement, checkPlaceholder: Bool = false) -> Position? {
-        guard let value = attribute(field, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var selection = attribute(field, kAXSelectedTextRangeAttribute)
+        if selection == nil, let ranges = attribute(field, kAXSelectedTextRangesAttribute) as? [AXValue], ranges.count == 1 {
+            selection = ranges[0]
+        }
+        guard let value = selection, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
         guard AXValueGetValue(value as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0 else { return nil }
         var position = Position(location: range.location, length: range.length, count: attribute(field, kAXNumberOfCharactersAttribute) as? Int)
@@ -149,14 +145,14 @@ struct DictationTarget {
             position.emptyParagraph = attribute(field, kAXValueAttribute) as? String == "\n"
         }
         if checkPlaceholder, !position.emptyParagraph {
-            position.emptyParagraph = isEmptyWebEditor(field, at: position)
+            position.emptyParagraph = showsPlaceholder(field, at: position)
         }
         return position
     }
 
     static func containsInsertedText(_ text: String, in field: AXUIElement, from before: Position, changedDuringInput: Bool) -> Bool {
         guard let after = position(in: field) else { return false }
-        if before.emptyParagraph, isEmptyWebEditor(field, at: after) { return false }
+        if before.emptyParagraph, showsPlaceholder(field, at: after) { return false }
         func parameterized(_ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
             var value: CFTypeRef?
             return AXUIElementCopyParameterizedAttributeValue(field, name as CFString, parameter, &value) == .success ? value : nil

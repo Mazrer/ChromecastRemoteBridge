@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import IOKit.hid
 import XCTest
 @testable import ChromecastRemoteBridge
@@ -68,6 +69,22 @@ final class BridgeInputTests: XCTestCase {
         XCTAssertEqual(ChromecastRemote.nextCandidate([live[1]], excluding: []), replacement)
         XCTAssertEqual(ChromecastRemote.nextCandidate(live, excluding: [previous]), replacement)
         XCTAssertNil(ChromecastRemote.nextCandidate([], excluding: [previous]))
+    }
+
+    func testMissingAccessibilityFieldStillAllowsPasteOnlyWhileTargetIsCurrent() throws {
+        try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input disables dictation")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["10"]
+        try process.run()
+        defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
+
+        var frontmost: pid_t? = process.processIdentifier
+        let target = try XCTUnwrap(DictationTarget.capture { frontmost })
+        XCTAssertNil(target.focusedField())
+        XCTAssertTrue(target.acceptsKeyboardInput)
+        frontmost = nil
+        XCTAssertFalse(target.acceptsKeyboardInput)
     }
 
     func testUnicodeInputPreservesLongTextAndSurrogatePairs() throws {

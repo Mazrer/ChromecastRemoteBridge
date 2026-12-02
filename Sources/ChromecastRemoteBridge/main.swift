@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import Carbon
 import CoreBluetooth
 import CoreGraphics
 import Foundation
@@ -314,6 +315,10 @@ enum KeymapStore {
 
 // MARK: - System Event Poster
 
+enum DictationDelivery {
+    case confirmed, dispatched, unconfirmed
+}
+
 enum SystemEventPoster {
     private static let mediaKeyCodes: [String: Int32] = [
         "volume_up": 0,    // NX_KEYTYPE_SOUND_UP
@@ -355,71 +360,71 @@ enum SystemEventPoster {
         postMediaKey(7)
     }
 
-    @MainActor static func pasteText(_ text: String, to target: DictationTarget?, replacing insertion: DictationTarget.Insertion? = nil,
-                                     onConfirmed: ((DictationTarget.Insertion) -> Void)? = nil, while isCurrent: () -> Bool) async -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, isCurrent(), isAccessibilityTrusted(), let target, let field = target.focusedField() else { return false }
-        var replacementEvents: [CGEvent]?
-        if let insertion {
-            guard let events = unicodeEvents(for: trimmed), insertion.selectOriginal(in: field) else { return false }
-            replacementEvents = events
-        }
-        guard let initial = DictationTarget.position(in: field, checkPlaceholder: insertion == nil) else { return false }
-        if let insertion, initial.location != insertion.location || initial.length != insertion.original.utf16.count { return false }
-        func confirmed(within timeout: Duration, changedDuringInput: Bool = false) async -> Bool {
-            let clock = ContinuousClock()
-            let deadline = clock.now + timeout
-            var confirmation = DictationTarget.Confirmation()
-            while clock.now < deadline {
-                guard isCurrent(), target.focusedField() != nil, !Task.isCancelled else { return false }
-                let matches = DictationTarget.containsInsertedText(trimmed, in: field, from: initial, changedDuringInput: changedDuringInput)
-                if confirmation.observe(matches, at: clock.now) {
-                    if let onConfirmed, let receipt = target.insertion(of: trimmed, from: initial, in: field) { onConfirmed(receipt) }
-                    return true
-                }
-                try? await Task.sleep(for: .milliseconds(35))
-            }
-            return false
-        }
-        if let replacementEvents {
-            guard isCurrent(), target.focusedField() != nil else { return false }
-            for event in replacementEvents { event.postToPid(target.pid) }
-            return await confirmed(within: .milliseconds(1200))
-        }
-        if initial.emptyParagraph, DictationTarget.isEmptyWebEditor(field, at: initial) {
-            // 通过真实编辑事件提交整段文字。直接设置 AXValue 可能只更新画面，遗漏网页的 input 事件。
-            guard let events = unicodeEvents(for: trimmed) else { return false }
-            for index in stride(from: 0, to: events.count, by: 2) {
-                guard isCurrent(), target.focusedField() != nil else { return false }
-                events[index].postToPid(target.pid)
-                events[index + 1].postToPid(target.pid)
-            }
-            if await confirmed(within: .milliseconds(550)) { return true }
-            guard isCurrent(), !Task.isCancelled, target.focusedField() != nil,
-                  let unchanged = DictationTarget.position(in: field),
-                  DictationTarget.isEmptyWebEditor(field, at: unchanged) else { return false }
-        }
+    @MainActor static func pasteText(_ text: String, replacing insertion: DictationTarget.Insertion? = nil,
+                                     pasteboard: NSPasteboard = .general, onConfirmed: ((DictationTarget.Insertion) -> Void)? = nil,
+                                     frontmostPID: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+                                     while isCurrent: () -> Bool) async -> DictationDelivery {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, isCurrent(), !Task.isCancelled,
+              isAccessibilityTrusted(), !IsSecureEventInputEnabled() else { return .unconfirmed }
+
         // 旧版借助下面的快捷键输入，恢复剪贴板时可能覆盖其他应用刚复制的内容。
-        // Cmd + V
-        let chunks = trimmed.contains(where: { $0.isNewline }) ? [trimmed] : trimmed.map(String.init)
-        let length = trimmed.utf16.count
-        var changedDuringInput = false
-        var posted = 0
-        for chunk in chunks {
-            guard let events = unicodeEvents(for: chunk) else { return false }
-            for index in stride(from: 0, to: events.count, by: 2) {
-                let sameLengthHint = posted == 1 && initial.emptyParagraph && initial.count == length && initial.location == length && initial.length == 0
-                if posted.isMultiple(of: 12) || sameLengthHint {
-                    if posted > 0 { try? await Task.sleep(for: .milliseconds(sameLengthHint ? 55 : 12)) }
-                    guard isCurrent(), let current = target.focusedField(), CFEqual(field, current) else { return false }
-                    if sameLengthHint, let intermediate = DictationTarget.position(in: field) { changedDuringInput = intermediate != initial }
+        let transfer = DictationPasteboard.prepare(text, on: pasteboard)
+        defer { transfer?.restore() }
+        guard isCurrent(), !Task.isCancelled,
+              let target = insertion?.target ?? DictationTarget.capture(frontmostPID: frontmostPID) else { return .unconfirmed }
+        let field = target.focusedField()
+        if let insertion {
+            guard let field, insertion.selectOriginal(in: field) else { return .unconfirmed }
+        }
+        let before = field.flatMap { DictationTarget.position(in: $0, checkPlaceholder: insertion == nil) }
+        if let insertion, before?.location != insertion.location || before?.length != insertion.original.utf16.count { return .unconfirmed }
+
+        // 通过真实编辑事件提交整段文字。直接设置 AXValue 可能只更新画面，遗漏网页的 input 事件。
+        if let transfer {
+            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false),
+                  isCurrent(), target.acceptsKeyboardInput, transfer.ownsContents,
+                  insertion == nil || insertion?.target.focusedField() != nil else { return .unconfirmed }
+            // Cmd + V
+            for event in [down, up] {
+                event.flags = .maskCommand
+                event.postToPid(target.pid)
+            }
+        } else {
+            // 保密或尚未兑现的剪贴板内容必须原样保留。
+            for (index, character) in text.enumerated() {
+                if index.isMultiple(of: 12) {
+                    if index > 0 { try? await Task.sleep(for: .milliseconds(12)) }
+                    guard isCurrent(), !Task.isCancelled, target.acceptsKeyboardInput else { return .unconfirmed }
                 }
-                events[index].postToPid(target.pid)
-                events[index + 1].postToPid(target.pid)
-                posted += 1
+                guard let events = unicodeEvents(for: String(character)) else { return .unconfirmed }
+                for event in events { event.postToPid(target.pid) }
             }
         }
-        return await confirmed(within: .milliseconds(1200), changedDuringInput: changedDuringInput)
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        var confirmation = DictationTarget.Confirmation()
+        var readAt: ContinuousClock.Instant?
+        while clock.now < deadline {
+            guard isCurrent(), !Task.isCancelled else { return .unconfirmed }
+            if let field, let before, target.focusedField() != nil {
+                let matches = DictationTarget.containsInsertedText(text, in: field, from: before, changedDuringInput: false)
+                if confirmation.observe(matches, at: clock.now) {
+                    if let onConfirmed, let receipt = target.insertion(of: text, from: before, in: field) { onConfirmed(receipt) }
+                    return .confirmed
+                }
+            } else {
+                if transfer == nil { return .unconfirmed }
+                if transfer?.wasRead == true {
+                    if let readAt, clock.now - readAt >= .milliseconds(180) { return .dispatched }
+                    if readAt == nil { readAt = clock.now }
+                }
+            }
+            if transfer?.ownsContents == false { return .unconfirmed }
+            try? await Task.sleep(for: .milliseconds(35))
+        }
+        return transfer?.wasRead == true ? .dispatched : .unconfirmed
     }
 
     static func unicodeEvents(for text: String) -> [CGEvent]? {
@@ -647,7 +652,7 @@ enum RemoteVoiceOverlayState: Equatable {
     case finalizing
     case completed(String)
     case failed(String)
-    case unconfirmed(String)
+    case unconfirmed(String, dispatched: Bool)
     case retrying
     case review(original: String, candidate: String, canReplace: Bool, note: String?)
     case notice(String)
@@ -661,7 +666,7 @@ final class RemoteVoiceOverlayModel: ObservableObject {
     @Published var canRetry = false
     var onFinishAndPaste: (() -> Void)?
     var onCancel: (() -> Void)?
-    var onCopy: ((String) -> Void)?
+    var onCopy: ((String, Bool) -> Void)?
     var onRetry: (() -> Void)?
     var onKeep: (() -> Void)?
     var onCopyCandidate: (() -> Void)?
@@ -687,7 +692,7 @@ final class RemoteVoiceOverlayController {
         didSet { model.onFinishAndPaste = onFinishAndPaste }
     }
     var onCancel: (() -> Void)? { didSet { model.onCancel = onCancel } }
-    var onCopy: ((String) -> Void)? { didSet { model.onCopy = onCopy } }
+    var onCopy: ((String, Bool) -> Void)? { didSet { model.onCopy = onCopy } }
     var onRetry: (() -> Void)? { didSet { model.onRetry = onRetry } }
     var onKeep: (() -> Void)? { didSet { model.onKeep = onKeep } }
     var onCopyCandidate: (() -> Void)? { didSet { model.onCopyCandidate = onCopyCandidate } }
@@ -738,10 +743,10 @@ final class RemoteVoiceOverlayController {
         scheduleAutoHide(after: 2.0)
     }
 
-    func showUnconfirmed(_ text: String, canRetry: Bool = false) {
+    func showUnconfirmed(_ text: String, dispatched: Bool, canRetry: Bool = false) {
         hideWorkItem?.cancel()
         model.canRetry = canRetry
-        model.state = .unconfirmed(text)
+        model.state = .unconfirmed(text, dispatched: dispatched)
         presentPanel()
         scheduleAutoHide(after: 7)
     }
@@ -907,11 +912,11 @@ private struct RemoteVoiceOverlayView: View {
                         if model.canRetry { retryButton }
                     }.font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
                 }
-            case .unconfirmed(let text):
+            case .unconfirmed(let text, let dispatched):
                 RemoteVoiceSurface {
                     HStack(spacing: 16) {
-                        Text("未确认写入")
-                        Button("复制听写") { model.onCopy?(text) }
+                        Text(dispatched ? "已发送到光标" : "未确认写入")
+                        Button("复制听写") { model.onCopy?(text, dispatched) }
                             .buttonStyle(.plain)
                             .foregroundStyle(Color.accentColor)
                             .accessibilityLabel("复制这次听写")
@@ -2867,9 +2872,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self.copyDictation(text) { self.voiceOverlay.showNotice("已复制新结果") }
             else { self.showCandidate(note: "复制失败，请重试") }
         }
-        voiceOverlay.onCopy = { [weak self] text in
-            guard let self, let index = self.unconfirmedText.lastIndex(of: text), self.copyDictation(text) else { return }
-            self.unconfirmedText.remove(at: index)
+        voiceOverlay.onCopy = { [weak self] text, dispatched in
+            guard let self, self.copyDictation(text) else { return }
+            if !dispatched, let index = self.unconfirmedText.lastIndex(of: text) { self.unconfirmedText.remove(at: index) }
             self.recoverDictationItem.isHidden = self.unconfirmedText.isEmpty
             self.voiceOverlay.hideImmediately()
         }
@@ -3076,7 +3081,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             voiceOverlay.showFailed("请先授予辅助功能权限，以便输入听写文字")
             return
         }
-        let destination = DictationTarget.capture()
         cancelRetry()
         dictationPhase = .authorizing
         dictationStartDate = press
@@ -3094,7 +3098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let vocabulary = self.vocabulary
             let terms = vocabulary.firstPassTerms(enabled: UserDefaults.standard.bool(forKey: DictationVocabulary.firstPassKey))
             self.dictation.begin(keepingAudio: self.dictationManager.enhanced && vocabulary.prompt != nil, terms: terms) { [weak self] output, segments in
-                self?.completeRemoteDictation(output, segments: segments, to: destination, turn: epoch)
+                self?.completeRemoteDictation(output, segments: segments, turn: epoch)
             }
             self.voiceMonitor.onAudioSamples = { [weak self] samples in
                 guard let self, !samples.isEmpty else { return }
@@ -3185,7 +3189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         voiceOverlay.hideImmediately()
     }
 
-    private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], to destination: DictationTarget?, turn: Int) {
+    private func completeRemoteDictation(_ output: SpeechOutput, segments: [DictationSegment], turn: Int) {
         guard isForwardingEnabled else { return }
         let showStatus = dictationPhase == .idle && dictationGeneration == turn
         switch output {
@@ -3203,20 +3207,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await previous?.value
                 guard let self, self.inputGeneration == epoch else { return }
                 var receipt: DictationTarget.Insertion?
-                let inserted = await SystemEventPoster.pasteText(text, to: destination, onConfirmed: { receipt = $0 }) { self.inputGeneration == epoch }
+                let delivery = await SystemEventPoster.pasteText(text, onConfirmed: { receipt = $0 }) { self.inputGeneration == epoch }
                 guard self.inputGeneration == epoch else { return }
                 if self.deliveringTurn == turn { self.deliveringTurn = nil }
                 self.cancelRetry()
                 self.recent = segments.isEmpty ? nil : RecentDictation(turn: turn, segments: segments, original: text, insertion: receipt)
                 let canRetry = self.recent != nil && self.vocabulary.prompt != nil
-                if inserted {
+                if delivery == .confirmed {
                     if self.dictationPhase == .idle, self.dictationGeneration == turn { self.voiceOverlay.showCompleted(text, canRetry: canRetry) }
                     self.viewModel.lastSignalSummary = "遥控器听写 → 已输入 \(text.count) 个字符"
                 } else {
-                    self.unconfirmedText.append(text)
-                    self.recoverDictationItem.isHidden = false
-                    if self.dictationPhase == .idle, self.dictationGeneration == turn { self.voiceOverlay.showUnconfirmed(text, canRetry: canRetry) }
-                    self.viewModel.lastSignalSummary = "听写已保留，可从菜单复制"
+                    if delivery == .unconfirmed {
+                        self.unconfirmedText.append(text)
+                        self.recoverDictationItem.isHidden = false
+                    }
+                    if self.dictationPhase == .idle, self.dictationGeneration == turn {
+                        self.voiceOverlay.showUnconfirmed(text, dispatched: delivery == .dispatched, canRetry: canRetry)
+                    }
+                    self.viewModel.lastSignalSummary = delivery == .dispatched ? "听写文字已发送到当前光标" : "听写已保留，可从菜单复制"
                 }
                 self.refreshStatusUI()
             }
@@ -3266,12 +3274,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         retryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var receipt: DictationTarget.Insertion?
-            let replaced = await SystemEventPoster.pasteText(text, to: insertion.target, replacing: insertion, onConfirmed: { receipt = $0 }) {
+            let replaced = await SystemEventPoster.pasteText(text, replacing: insertion, onConfirmed: { receipt = $0 }) {
                 !Task.isCancelled && self.recent?.turn == last.turn
             }
             guard !Task.isCancelled, self.recent?.turn == last.turn else { return }
             self.retryTask = nil
-            if replaced {
+            if replaced == .confirmed {
                 self.recent?.original = text
                 self.recent?.insertion = receipt
                 self.voiceOverlay.showNotice("已替换原句")
